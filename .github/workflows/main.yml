@@ -19,9 +19,9 @@ on:
         default: true
         type: boolean
       domain:
-        description: 'Your Cloudflare root domain (e.g. metahawladar.dpdns.org)'
-        required: true
-        default: 'metahawladar.dpdns.org'
+        description: 'Cloudflare root domain (keep "auto" to auto-detect from tunnel)'
+        required: false
+        default: 'auto'
         type: string
       panel_subdomain:
         description: 'Subdomain routed to Dokploy panel (port 3000)'
@@ -143,12 +143,28 @@ jobs:
               print(f"[WARN] Could not auto-create {target_repo} (token needs repo-create permission); using {base_repo}.")
               return base_repo
 
+          def ensure_not_empty(target_repo, token):
+              c = api_req("GET", f"https://api.github.com/repos/{target_repo}/commits?per_page=1", token)
+              if c.returncode == 0 and c.stdout.strip().startswith("[") and len(json.loads(c.stdout)) > 0:
+                  return
+              import base64
+              readme_b64 = base64.b64encode(b"# Backup Storage\n").decode("ascii")
+              ir = api_req("PUT", f"https://api.github.com/repos/{target_repo}/contents/README.md", token, data={"message": "Initialize backup repository", "content": readme_b64})
+              if ir.returncode == 0:
+                  print(f"[AUTO-INIT] Initialized empty repo {target_repo} with README.md")
+
           def get_or_create_release(target_repo, token, tag_name=None):
               t = tag_name or TAG
               r = api_req("GET", f"https://api.github.com/repos/{target_repo}/releases/tags/{t}", token)
               if r.returncode == 0:
                   return json.loads(r.stdout)
               cr = api_req("POST", f"https://api.github.com/repos/{target_repo}/releases", token, data={"tag_name": t, "name": f"{REL_TITLE} ({t})", "body": REL_BODY})
+              if cr.returncode != 0 and "422" in (cr.stderr or ""):
+                  ensure_not_empty(target_repo, token)
+                  r2 = api_req("GET", f"https://api.github.com/repos/{target_repo}/releases/tags/{t}", token)
+                  if r2.returncode == 0:
+                      return json.loads(r2.stdout)
+                  cr = api_req("POST", f"https://api.github.com/repos/{target_repo}/releases", token, data={"tag_name": t, "name": f"{REL_TITLE} ({t})", "body": REL_BODY})
               if cr.returncode != 0:
                   print(f"[ERROR] Failed to create release in {target_repo}: {cr.stderr.strip()}")
                   sys.exit(1)
@@ -506,7 +522,7 @@ jobs:
       - name: Run Auto-Router, WordPress Patcher & Realtime Full-Engine Sync
         env:
           CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
-          ROOT_DOMAIN: ${{ inputs.domain }}
+          ROOT_DOMAIN: ${{ (inputs.domain != '' && inputs.domain != 'auto') && inputs.domain || secrets.ROOT_DOMAIN || vars.ROOT_DOMAIN || 'auto' }}
           PANEL_SUB: ${{ inputs.panel_subdomain }}
           DURATION_INPUT: ${{ inputs.duration_minutes }}
           ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
@@ -524,6 +540,26 @@ jobs:
           IN_DOM: ${{ inputs.domain }}
           IN_SUB: ${{ inputs.panel_subdomain }}
         run: |
+          if [ -z "$ROOT_DOMAIN" ] || [ "$ROOT_DOMAIN" = "auto" ]; then
+            echo "[AUTO-DOMAIN] Detecting domain from Cloudflare Tunnel..."
+            DETECTED_DOM=$(python3 -c '
+            import re,sys,time; ps=sys.argv[1]
+            for _ in range(40):
+                try:
+                    txt=open("/tmp/cf_router/cloudflared.log",errors="ignore").read()
+                    hs=re.findall(r'\\?"hostname\\?"\s*:\s*\\?"([^"\\]+)',txt)
+                    m=[h[2:] for h in hs if h.startswith("*.")]+[h[len(ps)+1:] for h in hs if h.startswith(ps+".")]+[".".join(h.split(".")[1:]) for h in hs if len(h.split("."))>=3]
+                    if m: print(m[0]); sys.exit(0)
+                except FileNotFoundError: pass
+                time.sleep(0.5)
+            ' "$PANEL_SUB")
+            if [ -n "$DETECTED_DOM" ]; then
+              ROOT_DOMAIN="$DETECTED_DOM"
+              echo "[AUTO-DOMAIN] Detected root domain: $ROOT_DOMAIN"
+            else
+              echo "[WARN] Could not auto-detect domain from tunnel log; set ROOT_DOMAIN secret or domain input."
+            fi
+          fi
           PANEL_URL="https://${PANEL_SUB}.${ROOT_DOMAIN}"
           echo "=========================================================="
           echo " DOKPLOY PANEL : ${PANEL_URL}"
