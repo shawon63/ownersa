@@ -542,17 +542,32 @@ jobs:
         run: |
           if [ -z "$ROOT_DOMAIN" ] || [ "$ROOT_DOMAIN" = "auto" ]; then
             echo "[AUTO-DOMAIN] Detecting domain from Cloudflare Tunnel..."
-            DETECTED_DOM=$(python3 -c '
-            import re,sys,time; ps=sys.argv[1]
-            for _ in range(40):
-                try:
-                    txt=open("/tmp/cf_router/cloudflared.log",errors="ignore").read()
-                    hs=re.findall(r'\\?"hostname\\?"\s*:\s*\\?"([^"\\]+)',txt)
-                    m=[h[2:] for h in hs if h.startswith("*.")]+[h[len(ps)+1:] for h in hs if h.startswith(ps+".")]+[".".join(h.split(".")[1:]) for h in hs if len(h.split("."))>=3]
-                    if m: print(m[0]); sys.exit(0)
-                except FileNotFoundError: pass
-                time.sleep(0.5)
-            ' "$PANEL_SUB")
+            cat << 'DOMEOF' > /tmp/cf_router/detect_dom.py
+          import re, sys, time
+          panel_sub = sys.argv[1]
+          for _ in range(40):
+              try:
+                  txt = open("/tmp/cf_router/cloudflared.log", "r", errors="ignore").read()
+                  hosts = re.findall(r'\\?"hostname\\?"\s*:\s*\\?"([^"\\]+)', txt)
+                  for h in hosts:
+                      if h.startswith("*."):
+                          print(h[2:])
+                          sys.exit(0)
+                  for h in hosts:
+                      if h.startswith(panel_sub + "."):
+                          print(h[len(panel_sub) + 1:])
+                          sys.exit(0)
+                  for h in hosts:
+                      parts = h.split(".")
+                      if len(parts) >= 3:
+                          print(".".join(parts[1:]))
+                          sys.exit(0)
+              except FileNotFoundError:
+                  pass
+              time.sleep(0.5)
+          DOMEOF
+            sed -i 's/^          //' /tmp/cf_router/detect_dom.py
+            DETECTED_DOM=$(python3 /tmp/cf_router/detect_dom.py "$PANEL_SUB" || true)
             if [ -n "$DETECTED_DOM" ]; then
               ROOT_DOMAIN="$DETECTED_DOM"
               echo "[AUTO-DOMAIN] Detected root domain: $ROOT_DOMAIN"
