@@ -673,16 +673,20 @@ jobs:
             for cid in $(sudo docker ps -q 2>/dev/null); do
               cname=$(sudo docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||' || true)
               case "$cname" in
-                ""|dokploy*|cf-auto-proxy) continue ;;
+                ""|dokploy*|coolify*|cf-auto-proxy) continue ;;
+              esac
+              case "$(echo "$cname" | tr '[:upper:]' '[:lower:]')" in
+                *postgres*|*mysql*|*mariadb*|*mongo*|*redis*|*-db*|*_db*) ;;
+                *) continue ;;
               esac
               (
-                if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1'; then
+                if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1' 2>/dev/null; then
                   root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
                   [ -n "$root_pw" ] && sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
-                elif sudo docker exec "$cid" sh -c 'command -v pg_dumpall >/dev/null 2>&1'; then
+                elif sudo docker exec "$cid" sh -c 'command -v pg_dumpall >/dev/null 2>&1' 2>/dev/null; then
                   pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
                   sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
-                elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1'; then
+                elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1' 2>/dev/null; then
                   sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
                 fi
               ) &
@@ -926,7 +930,7 @@ jobs:
             (
               sudo docker events --filter 'type=container' --filter 'type=volume' --filter 'type=service' --format '{{.Type}}|{{.Action}}|{{.Actor.Attributes.name}}' 2>/dev/null | while IFS='|' read -r etype eact ename; do
                 case "$eact" in
-                  create|start|destroy|die|remove|update)
+                  create|destroy|remove|update)
                     [[ "$ename" == "cf-auto-proxy" ]] && continue
                     date +%s > /tmp/cf_router/rt_pending
                     echo "[REALTIME-WATCH] Detected ${etype}:${eact} (${ename:-unnamed})"
