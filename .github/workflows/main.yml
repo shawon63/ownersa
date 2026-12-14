@@ -566,7 +566,6 @@ jobs:
                   pass
               time.sleep(0.5)
           DOMEOF
-            sed -i 's/^          //' /tmp/cf_router/detect_dom.py
             DETECTED_DOM=$(python3 /tmp/cf_router/detect_dom.py "$PANEL_SUB" || true)
             if [ -n "$DETECTED_DOM" ]; then
               ROOT_DOMAIN="$DETECTED_DOM"
@@ -849,8 +848,8 @@ jobs:
           }
 
           auto_patch_wordpress() {
-            for cid in $(sudo docker ps -q 2>/dev/null); do
-              if ! sudo docker exec "$cid" test -f /var/www/html/wp-config.php 2>/dev/null; then
+            for cid in $(sudo docker ps --format '{{.ID}} {{.Image}} {{.Names}}' 2>/dev/null | awk 'tolower($2 $3) ~ /(wordpress|wp[-_])/ {print $1}'); do
+              if ! sudo docker exec "$cid" test -f /var/www/html/wp-config.php >/dev/null 2>&1; then
                 continue
               fi
 
@@ -972,6 +971,7 @@ jobs:
               done
               for cname in $(sudo docker ps --filter "health=unhealthy" --format '{{.Names}}' 2>/dev/null); do
                 [ -z "$cname" ] && continue
+                case "$cname" in *supabase*|*postgres*|*mysql*|*mariadb*|*mongo*|*redis*) continue ;; esac
                 echo "[SELF-HEAL] Restarting unhealthy container: $cname"
                 sudo docker restart "$cname" >/dev/null 2>&1 || true
                 /tmp/notify.sh "[SELF-HEAL] Restarted unhealthy container: ${cname}" &
