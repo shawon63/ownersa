@@ -982,10 +982,8 @@ jobs:
             fi
 
             : > /tmp/bk_state/active_vols.txt
-            for vdir in /var/lib/docker/volumes/*/; do
-              [ -d "$vdir" ] || continue
-              local vname
-              vname=$(basename "$vdir")
+            for vname in $(sudo find /var/lib/docker/volumes -maxdepth 1 -mindepth 1 -type d -printf '%f\n' 2>/dev/null); do
+              local vdir="/var/lib/docker/volumes/${vname}"
               echo "$vname" >> /tmp/bk_state/active_vols.txt
               local vid
               vid=$(printf '%s' "$vname" | md5sum | awk '{print substr($1,1,12)}')
@@ -1359,7 +1357,7 @@ jobs:
             echo "[24/7-RENEW] Rolling overlap already synced & handed off — exiting cleanly."
             exit 0
           fi
-          if [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ] && [ -x /tmp/run_backup.sh ]; then
+          if [ "$JOB_STATUS" != "failure" ] && [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ] && [ -x /tmp/run_backup.sh ]; then
             /tmp/run_backup.sh "shutdown" || true
           fi
           if [ "$AUTO_RENEW" = "true" ] && [ "$JOB_STATUS" != "cancelled" ]; then
