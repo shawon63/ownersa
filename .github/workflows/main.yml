@@ -547,6 +547,10 @@ jobs:
                   elif vn in old_v4.get("volumes", {}):
                       final_v4["volumes"][vn] = old_v4["volumes"][vn]
 
+              if len(final_v4["volumes"]) == 0 and len(old_v4.get("volumes", {})) > 0:
+                  print("[GUARD] Refusing to overwrite existing snapshot with 0 volumes!")
+                  sys.exit(0)
+
               keep_names = set()
               if final_v4.get("core"):
                   for p in final_v4["core"]["parts"]:
@@ -745,6 +749,7 @@ jobs:
               for dump in $(sudo find /etc/dokploy/_live_dumps -maxdepth 1 -name '*.sql' -size +0c 2>/dev/null); do
                 cname=$(basename "$dump" .sql)
                 cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
+                [ -z "$cid" ] && case "$cname" in dokploy-postgres*) cid=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true) ;; esac
                 [ -z "$cid" ] && continue
                 if sudo docker exec "$cid" sh -c 'command -v mariadb >/dev/null 2>&1 || command -v mysql >/dev/null 2>&1'; then
                   root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
@@ -924,6 +929,10 @@ jobs:
                 return 0
               fi
             fi
+            if ! sudo docker ps -q 2>/dev/null | grep -q .; then
+              echo "[SYNC-BACKUP:${why}] No running containers — skipping backup to protect existing snapshot."
+              return 0
+            fi
             local t0
             t0=$(date +%s)
             echo "[SYNC-BACKUP:${why}] Creating full-engine snapshot (/var/lib/docker + /etc/dokploy)..."
@@ -932,7 +941,9 @@ jobs:
             for cid in $(sudo docker ps -q 2>/dev/null); do
               cname=$(sudo docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||' || true)
               case "$cname" in
-                ""|dokploy*|coolify*|cf-auto-proxy) continue ;;
+                ""|cf-auto-proxy) continue ;;
+                dokploy-postgres*) ;;
+                dokploy*|coolify*) continue ;;
               esac
               case "$(echo "$cname" | tr '[:upper:]' '[:lower:]')" in
                 *postgres*|*mysql*|*mariadb*|*mongo*|*redis*|*-db*|*_db*) ;;
