@@ -1284,6 +1284,15 @@ jobs:
 
             if [ "$NOW_EPOCH" -ge "$NEXT_HEAL_EPOCH" ]; then
               NEXT_HEAL_EPOCH=$((NOW_EPOCH + 30))
+              if [ "$ELAPSED" -ge 90 ] && ! curl -fsS --connect-timeout 2 --max-time 3 -o /dev/null http://127.0.0.1:3000; then
+                last_p_heal=$(cat /tmp/cf_router/last_panel_heal 2>/dev/null || echo 0)
+                if [ $((NOW_EPOCH - last_p_heal)) -ge 90 ]; then
+                  echo "$NOW_EPOCH" > /tmp/cf_router/last_panel_heal
+                  echo "[SELF-HEAL] Dokploy panel (3000) not responding — force-restarting dokploy service..."
+                  sudo docker service update --force dokploy >/dev/null 2>&1 || sudo docker restart dokploy >/dev/null 2>&1 || true
+                  /tmp/notify.sh "[SELF-HEAL] Dokploy panel (3000) down — restarting service on ${PANEL_URL}" &
+                fi
+              fi
               for cname in $(sudo docker ps -a --filter "status=exited" --filter "status=dead" --format '{{.Names}}|{{.Status}}' 2>/dev/null | grep -vE 'Exited \(0\)' | cut -d'|' -f1); do
                 [ -z "$cname" ] && continue
                 echo "[SELF-HEAL] Restarting crashed container: $cname"
