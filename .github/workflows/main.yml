@@ -414,7 +414,7 @@ jobs:
               rc_path = os.path.join(target_dir, "dl_rc")
               hash_dir = "/tmp/cf_router/vol_hashes"
               os.makedirs(hash_dir, exist_ok=True)
-              os.makedirs("/var/lib/docker/volumes", exist_ok=True)
+              subprocess.run(["sudo", "mkdir", "-p", "/var/lib/docker/volumes"], check=True)
 
               def _extract_entry(parts, dest_dir, hash_key, hash_val):
                   for pt in parts:
@@ -426,7 +426,8 @@ jobs:
                               if rc and rc != "0" and not os.path.exists(ppath):
                                   raise RuntimeError(f"Download failed before {pt['name']}")
                           time.sleep(0.1)
-                  os.makedirs(dest_dir, exist_ok=True)
+                  if dest_dir != "/":
+                      subprocess.run(["sudo", "mkdir", "-p", dest_dir], check=True)
                   proc = subprocess.Popen(["sudo", "tar", "-I", "zstd -d -T0", "-xpf", "-", "-C", dest_dir], stdin=subprocess.PIPE)
                   for pt in parts:
                       ppath = os.path.join(target_dir, pt["name"])
