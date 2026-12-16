@@ -736,22 +736,6 @@ jobs:
               curl -fsSL "https://github.com/Dokploy/dokploy/releases/download/${DOKPLOY_VER}/install.sh" | sudo ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
             fi
 
-            # Sync newly generated Swarm postgres secret with restored dokploy-postgres volume
-            for _ in $(seq 1 30); do
-              PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
-              [ -n "$PG_CID" ] && sudo docker exec "$PG_CID" pg_isready -U dokploy >/dev/null 2>&1 && break
-              sleep 1
-            done
-            if [ -n "${PG_CID:-}" ]; then
-              sudo docker exec "$PG_CID" sh -c '
-                PW=$(cat /run/secrets/*postgres* 2>/dev/null | head -n1)
-                if [ -n "$PW" ]; then
-                  psql -U dokploy -d dokploy -c "ALTER USER dokploy WITH PASSWORD '''$PW''';" >/dev/null 2>&1 ||                   psql -U postgres -c "ALTER USER dokploy WITH PASSWORD '''$PW''';" >/dev/null 2>&1 || true
-                fi
-              ' || true
-              sudo docker service update --force dokploy >/dev/null 2>&1 || true
-            fi
-
             if sudo test -d /etc/dokploy/compose; then
               for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
                 cdir=$(dirname "$cfile")
@@ -776,6 +760,17 @@ jobs:
                 fi
               done
               sudo rm -rf /etc/dokploy/_live_dumps
+            fi
+            # Sync newly generated Swarm postgres secret with restored dokploy-postgres volume (AFTER live_dumps)
+            PG_CID=""
+            for _ in $(seq 1 30); do
+              PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+              [ -n "$PG_CID" ] && sudo docker exec "$PG_CID" pg_isready -U dokploy >/dev/null 2>&1 && break
+              sleep 1
+            done
+            if [ -n "${PG_CID:-}" ]; then
+              sudo docker exec "$PG_CID" sh -c 'PW=$(tr -d "\r\n" < "$(ls /run/secrets/*postgres* 2>/dev/null | head -n1)"); [ -n "$PW" ] && { psql -U dokploy -d dokploy -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || psql -U postgres -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || true; }' || true
+              sudo docker service update --force dokploy >/dev/null 2>&1 || true
             fi
             echo "=== FULL-ENGINE RESTORE COMPLETE in $(($(date +%s) - t0))s! ==="
           else
@@ -1316,14 +1311,18 @@ jobs:
                 sudo docker restart dokploy-traefik >/dev/null 2>&1 || sudo docker start dokploy-traefik >/dev/null 2>&1 || true
               fi
 
-              # Layer 2: Dokploy Panel (port 3000) HTTP healthcheck + auto-recover
+              # Layer 2: Dokploy Panel (port 3000) HTTP healthcheck + auto-recover (with postgres secret sync)
               if [ "$ELAPSED" -ge 90 ] && ! curl -fsS --connect-timeout 2 --max-time 3 -o /dev/null http://127.0.0.1:3000; then
                 last_p_heal=$(cat /tmp/cf_router/last_panel_heal 2>/dev/null || echo 0)
                 if [ $((NOW_EPOCH - last_p_heal)) -ge 90 ]; then
                   echo "$NOW_EPOCH" > /tmp/cf_router/last_panel_heal
-                  echo "[SELF-HEAL] Dokploy panel (3000) not responding — force-restarting dokploy service..."
+                  echo "[SELF-HEAL] Dokploy panel (3000) not responding — syncing postgres secret & restarting dokploy..."
+                  PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+                  if [ -n "$PG_CID" ]; then
+                    sudo docker exec "$PG_CID" sh -c 'PW=$(tr -d "\r\n" < "$(ls /run/secrets/*postgres* 2>/dev/null | head -n1)"); [ -n "$PW" ] && { psql -U dokploy -d dokploy -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || psql -U postgres -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || true; }' || true
+                  fi
                   sudo docker service update --force dokploy >/dev/null 2>&1 || sudo docker restart dokploy >/dev/null 2>&1 || true
-                  /tmp/notify.sh "[SELF-HEAL] Dokploy panel (3000) down — restarting service on ${PANEL_URL}" &
+                  /tmp/notify.sh "[SELF-HEAL] Dokploy panel (3000) down — synced DB & restarted service on ${PANEL_URL}" &
                 fi
               fi
 
