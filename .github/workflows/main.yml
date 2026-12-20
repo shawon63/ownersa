@@ -812,17 +812,31 @@ jobs:
             done
             if [ -n "${PG_CID:-}" ]; then
               sudo docker exec "$PG_CID" sh -c 'PW=$(tr -d "\r\n" < "$(ls /run/secrets/*postgres* 2>/dev/null | head -n1)"); [ -n "$PW" ] && { psql -U dokploy -d dokploy -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || psql -U postgres -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || true; }' || true
-              ENV_ARGS=""
+              ENV_ARGS=()
+              SECRET_UPDATED=0
               if sudo test -s /etc/dokploy/_dokploy_auth_secret.env; then
+                echo "[RESTORE] Found /etc/dokploy/_dokploy_auth_secret.env — restoring Dokploy encryption secrets..."
                 while IFS='=' read -r k v; do
                   case "$k" in
                     BETTER_AUTH_SECRET|ENCRYPTION_KEY)
-                      [ -n "$v" ] && ENV_ARGS="$ENV_ARGS --env-add ${k}=${v}"
+                      if [ -n "$v" ]; then
+                        ENV_ARGS+=(--env-add "${k}=${v}")
+                        [ "$k" = "BETTER_AUTH_SECRET" ] && ENV_ARGS+=(--env-rm "BETTER_AUTH_SECRET_FILE")
+                        [ "$k" = "ENCRYPTION_KEY" ] && ENV_ARGS+=(--env-rm "ENCRYPTION_KEY_FILE")
+                        SECRET_UPDATED=1
+                      fi
                       ;;
                   esac
                 done < <(sudo cat /etc/dokploy/_dokploy_auth_secret.env)
+              else
+                echo "[RESTORE][WARN] /etc/dokploy/_dokploy_auth_secret.env not found in snapshot — fresh secret will be used."
               fi
-              sudo docker service update --force $ENV_ARGS dokploy >/dev/null 2>&1 || true
+              if sudo docker service update --force "${ENV_ARGS[@]}" dokploy >/tmp/dokploy_secret_restore.log 2>&1; then
+                [ "$SECRET_UPDATED" -eq 1 ] && echo "[RESTORE] Dokploy auth secret restored and service updated successfully."
+              else
+                echo "[RESTORE][WARN] docker service update failed:"
+                tail -n 8 /tmp/dokploy_secret_restore.log || true
+              fi
             fi
             echo "=== FULL-ENGINE RESTORE COMPLETE in $(($(date +%s) - t0))s! ==="
           else
@@ -1034,15 +1048,38 @@ jobs:
             done
             wait
 
-            # Persist Dokploy encryption secrets from the exact dokploy Swarm app container (never traefik/redis/postgres)
+            # Persist Dokploy encryption secrets (both direct ENV vars AND v0.29.3+ Docker Swarm secret files!)
             DK_CID=$(sudo docker ps -q --filter "label=com.docker.swarm.service.name=dokploy" | head -n1 || true)
             [ -z "${DK_CID:-}" ] && DK_CID=$(sudo docker ps -q --filter "name=^/dokploy\." | head -n1 || true)
             if [ -n "${DK_CID:-}" ]; then
-              DK_SECRETS=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$DK_CID" | grep -E '^(BETTER_AUTH_SECRET|ENCRYPTION_KEY)=' || true)
-              if [ -n "$DK_SECRETS" ]; then
-                printf '%s\n' "$DK_SECRETS" | sudo tee /etc/dokploy/_dokploy_auth_secret.env >/dev/null
+              DK_TMP_ENV=$(mktemp)
+              DK_ALL_ENV=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$DK_CID" 2>/dev/null || true)
+              # 1) Direct env vars
+              for sk in BETTER_AUTH_SECRET ENCRYPTION_KEY; do
+                val=$(printf '%s\n' "$DK_ALL_ENV" | sed -n "s/^${sk}=//p" | head -n1)
+                if [ -n "$val" ]; then
+                  printf '%s=%s\n' "$sk" "$val" >> "$DK_TMP_ENV"
+                fi
+              done
+              # 2) Docker Swarm *_FILE secrets (e.g. BETTER_AUTH_SECRET_FILE=/run/secrets/dokploy-auth-secret)
+              for sk in BETTER_AUTH_SECRET ENCRYPTION_KEY; do
+                if ! grep -q "^${sk}=" "$DK_TMP_ENV" 2>/dev/null; then
+                  fpath=$(printf '%s\n' "$DK_ALL_ENV" | sed -n "s/^${sk}_FILE=//p" | head -n1)
+                  [ -z "$fpath" ] && [ "$sk" = "BETTER_AUTH_SECRET" ] && fpath="/run/secrets/dokploy-auth-secret"
+                  if [ -n "$fpath" ]; then
+                    fval=$(sudo docker exec "$DK_CID" sh -c "test -r '$fpath' && tr -d '\r\n' < '$fpath'" 2>/dev/null || true)
+                    if [ -n "$fval" ]; then
+                      printf '%s=%s\n' "$sk" "$fval" >> "$DK_TMP_ENV"
+                    fi
+                  fi
+                fi
+              done
+              if [ -s "$DK_TMP_ENV" ]; then
+                sudo cp "$DK_TMP_ENV" /etc/dokploy/_dokploy_auth_secret.env
                 sudo chmod 600 /etc/dokploy/_dokploy_auth_secret.env 2>/dev/null || true
+                echo "[SYNC-BACKUP] Saved Dokploy auth secret key(s): $(cut -d= -f1 "$DK_TMP_ENV" | tr '\n' ' ')"
               fi
+              rm -f "$DK_TMP_ENV"
             fi
 
             if [ "$why" = "shutdown" ]; then
@@ -1392,15 +1429,21 @@ jobs:
                   if [ -n "$PG_CID" ]; then
                     sudo docker exec "$PG_CID" sh -c 'PW=$(tr -d "\r\n" < "$(ls /run/secrets/*postgres* 2>/dev/null | head -n1)"); [ -n "$PW" ] && { psql -U dokploy -d dokploy -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || psql -U postgres -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || true; }' || true
                   fi
-                  HEAL_ENV=""
+                  HEAL_ENV=()
                   if sudo test -s /etc/dokploy/_dokploy_auth_secret.env; then
                     while IFS='=' read -r k v; do
                       case "$k" in
-                        BETTER_AUTH_SECRET|ENCRYPTION_KEY) [ -n "$v" ] && HEAL_ENV="$HEAL_ENV --env-add ${k}=${v}" ;;
+                        BETTER_AUTH_SECRET|ENCRYPTION_KEY)
+                          if [ -n "$v" ]; then
+                            HEAL_ENV+=(--env-add "${k}=${v}")
+                            [ "$k" = "BETTER_AUTH_SECRET" ] && HEAL_ENV+=(--env-rm "BETTER_AUTH_SECRET_FILE")
+                            [ "$k" = "ENCRYPTION_KEY" ] && HEAL_ENV+=(--env-rm "ENCRYPTION_KEY_FILE")
+                          fi
+                          ;;
                       esac
                     done < <(sudo cat /etc/dokploy/_dokploy_auth_secret.env)
                   fi
-                  sudo docker service update --force $HEAL_ENV dokploy >/dev/null 2>&1 || sudo docker restart dokploy >/dev/null 2>&1 || true
+                  sudo docker service update --force "${HEAL_ENV[@]}" dokploy >/dev/null 2>&1 || sudo docker restart dokploy >/dev/null 2>&1 || true
                   /tmp/notify.sh "[SELF-HEAL] Dokploy panel (3000) down — synced DB & restarted service on ${PANEL_URL}" &
                 fi
               fi
