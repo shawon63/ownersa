@@ -2037,7 +2037,8 @@ jobs:
                   fi
                 fi
               fi
-              if [ "$P2P_READY" = "1" ] && dispatch_next_session "$PANEL_URL" "$P2P_TOK"; then
+              P2P_URL="https://p2p-handoff.${ROOT_DOMAIN}"
+              if [ "$P2P_READY" = "1" ] && dispatch_next_session "$P2P_URL" "$P2P_TOK"; then
                 touch /tmp/cf_router/renew_ok
                 echo "[24/7-RENEW] Next session triggered with DIRECT P2P handoff! Waiting for transfer ACK..."
                 /tmp/notify.sh "Direct P2P Handoff Started (24/7): ${PANEL_URL}" &
