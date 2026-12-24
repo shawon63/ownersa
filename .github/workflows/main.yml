@@ -1897,7 +1897,7 @@ jobs:
 
           http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
           P2PEOF
-                  python3 /tmp/cf_router/p2p_server.py "$P2P_TOK" "$P2P_SNAP" >/dev/null 2>&1 &
+                  python3 /tmp/cf_router/p2p_server.py "$P2P_TOK" "$P2P_SNAP" >/tmp/cf_router/p2p_server.log 2>&1 &
                   echo $! > /tmp/cf_router/p2p_server.pid
                   touch /tmp/cf_router/p2p_active
                   python3 - "$P2P_TOK" << 'NGXEOF'
@@ -1914,7 +1914,7 @@ jobs:
           ]
           marker = "location / {"
           if marker in txt:
-              txt = txt.replace(marker, "\n".join(lines) + "              " + marker, 1)
+              txt = txt.replace(marker, "\n".join(lines) + "              " + marker)
               open(path, "w", encoding="utf-8").write(txt)
           NGXEOF
                   if sudo docker exec cf-auto-proxy nginx -t >/dev/null 2>&1; then
@@ -1930,8 +1930,10 @@ jobs:
                 touch /tmp/cf_router/renew_ok
                 echo "[24/7-RENEW] Next session triggered with DIRECT P2P handoff! Waiting for transfer ACK..."
                 /tmp/notify.sh "Direct P2P Handoff Started (24/7): ${PANEL_URL}" &
+                ACK_OK=0
                 for _ in $(seq 1 120); do
                   if [ -f /tmp/cf_router/p2p_ack ]; then
+                    ACK_OK=1
                     echo "[P2P-HANDOFF] ACK received from new runner! Transfer complete."
                     [ -f /tmp/cf_router/p2p_server.pid ] && kill "$(cat /tmp/cf_router/p2p_server.pid)" 2>/dev/null || true
                     sudo rm -f /tmp/cf_router/handoff_snapshot.tar.zst /tmp/cf_router/p2p_active
@@ -1946,6 +1948,13 @@ jobs:
                 done
                 [ -f /tmp/cf_router/p2p_server.pid ] && kill "$(cat /tmp/cf_router/p2p_server.pid)" 2>/dev/null || true
                 sudo rm -f /tmp/cf_router/handoff_snapshot.tar.zst /tmp/cf_router/p2p_active
+                if [ "$ACK_OK" = "0" ]; then
+                  echo "[P2P-HANDOFF][WARN] No ACK received after 240s! Running safety backup to GitHub Releases..."
+                  cat /tmp/cf_router/p2p_server.log 2>/dev/null | tail -n 10 || true
+                  if [ "$ENABLE_SYNC" = "true" ] && [ -n "${GH_TOKEN:-}" ] && [ -n "${GH_REPO:-}" ] && [ -x /tmp/run_backup.sh ]; then
+                    /tmp/run_backup.sh "p2p-timeout-fallback" || true
+                  fi
+                fi
               else
                 [ -f /tmp/cf_router/p2p_server.pid ] && kill "$(cat /tmp/cf_router/p2p_server.pid)" 2>/dev/null || true
                 sudo rm -f /tmp/cf_router/handoff_snapshot.tar.zst /tmp/cf_router/p2p_active
