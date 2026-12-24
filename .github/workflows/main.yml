@@ -1316,10 +1316,10 @@ jobs:
               (
                 if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1' 2>/dev/null; then
                   root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
-                  [ -n "$root_pw" ] && sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
+                  [ -n "$root_pw" ] && timeout 45 sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
                 elif sudo docker exec "$cid" sh -c 'command -v pg_dumpall >/dev/null 2>&1' 2>/dev/null; then
                   pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
-                  sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
+                  timeout 45 sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
                 elif sudo docker exec "$cid" sh -c 'command -v mongodump >/dev/null 2>&1' 2>/dev/null; then
                   m_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^MONGO_INITDB_ROOT_USERNAME=' | head -n1 | cut -d= -f2- || true)
                   m_pass=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^MONGO_INITDB_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
@@ -1803,21 +1803,21 @@ jobs:
                   (
                     if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1' 2>/dev/null; then
                       root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
-                      [ -n "$root_pw" ] && sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
+                      [ -n "$root_pw" ] && timeout 45 sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
                     elif sudo docker exec "$cid" sh -c 'command -v pg_dumpall >/dev/null 2>&1' 2>/dev/null; then
                       pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
                       for _try in 1 2 3; do
                         sudo docker exec "$cid" psql -U "${pg_user:-postgres}" -c "CHECKPOINT;" >/dev/null 2>&1 || true
-                        sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
+                        timeout 45 sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
                         if sudo test -s "/etc/dokploy/_live_dumps/${cname}.sql"; then
-                          echo "[P2P-HANDOFF] Verified PG dump OK: ${cname} ($(sudo wc -c < "/etc/dokploy/_live_dumps/${cname}.sql") bytes)"
+                          echo "[P2P-HANDOFF] Verified PG dump OK: ${cname} ($(sudo stat -c%s "/etc/dokploy/_live_dumps/${cname}.sql") bytes)"
                           break
                         fi
                         echo "[P2P-HANDOFF][RETRY ${_try}/3] ${cname} dump empty — retrying (zero downtime)..."
                         sleep 2
                       done
                     elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1' 2>/dev/null; then
-                      sudo docker exec "$cid" redis-cli SAVE >/dev/null 2>&1 || true
+                      timeout 15 sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
                     fi
                   ) &
                 done
