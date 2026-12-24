@@ -1,4 +1,4 @@
-name: dokploy
+name: Self-Hosted Dokploy (Full-Engine Snapshot + Cloudflare Auto-Router + Realtime Sync)
 
 on:
   workflow_dispatch:
@@ -1018,10 +1018,9 @@ jobs:
                 echo "[P2P-HANDOFF] Extracting direct runner-to-runner snapshot..."
                 sudo tar -I "zstd -d -T0" -xpf /tmp/restore_parts/p2p_snapshot.tar.zst -C / || RESTORE_OK="false"
                 if [ "$RESTORE_OK" = "true" ] && [ -f /tmp/restore_parts/_p2p_url ] && [ -f /tmp/restore_parts/_p2p_tok ]; then
-                  ACK_URL="$(cat /tmp/restore_parts/_p2p_url)"
-                  ACK_TOK="$(cat /tmp/restore_parts/_p2p_tok)"
-                  curl -fsS --max-time 10 -X POST -H "X-Handoff-Token: ${ACK_TOK}" "${ACK_URL}/_p2p_handoff_${ACK_TOK}/ack" >/dev/null 2>&1 || true
-                  echo "[P2P-HANDOFF] Sent ACK to old runner — handoff transfer complete!"
+                  cp /tmp/restore_parts/_p2p_url /tmp/cf_router/_pending_ack_url
+                  cp /tmp/restore_parts/_p2p_tok /tmp/cf_router/_pending_ack_tok
+                  echo "[P2P-HANDOFF] Snapshot extracted OK — holding ACK until Dokploy panel (port 3000) is live (zero 502)!"
                 fi
               elif [ "$FMT_TYPE" = "v4" ]; then
                 python3 /tmp/gh_release_sync.py restore_v4 /tmp/restore_parts || RESTORE_OK="false"
@@ -1060,15 +1059,8 @@ jobs:
               fi
             fi
 
-            # Start cf-auto-proxy & cloudflared right away so the panel & tunnel connect fast
-            sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
-            sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
-              -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
-              nginx:alpine >/dev/null &
-            nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
-            echo $! > /tmp/cf_router/cloudflared.pid
-
             # Re-init Swarm for new runner IP while preserving all images, containers & volumes!
+            # (Start cf-auto-proxy & cloudflared ONLY after Dokploy port 3000 is ready to prevent 502!)
             if [ "$DOKPLOY_VER" = "latest" ] || [ "$DOKPLOY_VER" = "canary" ]; then
               curl -sSL https://dokploy.com/install.sh | sudo DOKPLOY_VERSION="$DOKPLOY_VER" ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
             else
@@ -1106,23 +1098,16 @@ jobs:
             fi
 
             if sudo test -d /etc/dokploy/compose; then
-              COMP_PIDS=()
+              echo "[RESTORE] Launching compose stacks in background (non-blocking)..."
               for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
                 cdir=$(dirname "$cfile")
                 proj_name=$(basename "$(dirname "$cdir")")
-                echo "[RESTORE] Starting compose stack '${proj_name}'..."
-                (
-                  clog="/tmp/compose_restore_${proj_name}.log"
-                  if ! timeout 120 sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$proj_name" >"$clog" 2>&1; then
-                    echo "[WARN] Compose stack '${proj_name}' failed or timed out on restore! Check .env / compose config:"
-                    tail -n 12 "$clog" 2>/dev/null || true
-                  else
-                    echo "[OK] Compose stack '${proj_name}' started."
-                  fi
-                ) &
-                COMP_PIDS+=($!)
+                nohup bash -c '
+                  cdir="$1"; proj="$2"
+                  clog="/tmp/compose_restore_${proj}.log"
+                  timeout 180 sudo bash -c '''cd "$1" && docker compose -p "$2" up -d''' _ "$cdir" "$proj" >"$clog" 2>&1 || true
+                ' _ "$cdir" "$proj_name" >/dev/null 2>&1 &
               done
-              [ "${#COMP_PIDS[@]}" -gt 0 ] && wait "${COMP_PIDS[@]}"
             fi
 
             # Restore remaining app DB live dumps (skipping dokploy-postgres already handled above)
@@ -1213,11 +1198,26 @@ jobs:
             done
           fi
 
+          echo "[WAIT] Waiting for Dokploy panel on port 3000 before switching Cloudflare Tunnel..."
+          for _ in $(seq 1 45); do
+            if curl -fsS --connect-timeout 2 --max-time 3 -o /dev/null http://127.0.0.1:3000 2>/dev/null; then
+              echo "[OK] Dokploy panel (port 3000) is live!"
+              break
+            fi
+            sleep 1
+          done
           if ! sudo docker ps -q --filter "name=^/cf-auto-proxy$" | grep -q .; then
             sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
             sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
               -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
               nginx:alpine >/dev/null
+          fi
+          if [ -f /tmp/cf_router/_pending_ack_url ] && [ -f /tmp/cf_router/_pending_ack_tok ]; then
+            ACK_URL="$(cat /tmp/cf_router/_pending_ack_url)"
+            ACK_TOK="$(cat /tmp/cf_router/_pending_ack_tok)"
+            curl -fsS --max-time 10 -X POST -H "X-Handoff-Token: ${ACK_TOK}" "${ACK_URL}/_p2p_handoff_${ACK_TOK}/ack" >/dev/null 2>&1 || true
+            rm -f /tmp/cf_router/_pending_ack_url /tmp/cf_router/_pending_ack_tok
+            echo "[P2P-HANDOFF] Sent ACK AFTER Dokploy went live (before new cloudflared) — zero-502 handoff!"
           fi
           if [ ! -f /tmp/cf_router/cloudflared.pid ] || ! kill -0 "$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null)" 2>/dev/null; then
             nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
