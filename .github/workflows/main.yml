@@ -959,9 +959,29 @@ jobs:
           EOF
 
           if [ "$ENABLE_SYNC" = "true" ]; then
+            WAIT_START=$(date +%s)
+            LAST_LOG_EPOCH=0
+            echo "[WAIT] Waiting for pre-fetch / P2P handoff status..."
             while [ ! -f /tmp/restore_parts/_fmt ] && [ ! -f /tmp/restore_parts/dl_rc ]; do
-              sleep 0.2
+              NOW_W=$(date +%s)
+              EL_W=$((NOW_W - WAIT_START))
+              if [ $((NOW_W - LAST_LOG_EPOCH)) -ge 10 ]; then
+                LAST_LOG_EPOCH="$NOW_W"
+                LAST_LINE=$(tail -n 1 /tmp/restore_parts/dl.log 2>/dev/null || echo "starting...")
+                echo "[WAIT ${EL_W}s] ${LAST_LINE}"
+              fi
+              if [ "$EL_W" -ge 300 ]; then
+                echo "[WAIT][TIMEOUT] Pre-fetch did not finish in 300s — dumping dl.log and continuing:"
+                cat /tmp/restore_parts/dl.log 2>/dev/null || true
+                echo "1" > /tmp/restore_parts/dl_rc
+                break
+              fi
+              sleep 1
             done
+            if [ -f /tmp/restore_parts/dl.log ]; then
+              echo "--- pre-fetch log (last 10 lines) ---"
+              tail -n 10 /tmp/restore_parts/dl.log 2>/dev/null || true
+            fi
           fi
           RESTORE_READY="false"
           if [ "$ENABLE_SYNC" = "true" ] && [ -f /tmp/restore_parts/_fmt ]; then
@@ -1774,74 +1794,126 @@ jobs:
                 P2P_SNAP="/tmp/cf_router/handoff_snapshot.tar.zst"
                 rm -f "$P2P_SNAP" /tmp/cf_router/p2p_ack
                 sync
+                echo "[P2P-HANDOFF] Dumping live databases (dokploy-postgres + all app DBs) & auth secrets for exact A-to-Z transfer..."
+                sudo rm -rf /etc/dokploy/_live_dumps && sudo mkdir -p /etc/dokploy/_live_dumps
+                for cid in $(sudo docker ps -q 2>/dev/null); do
+                  cname=$(sudo docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||' || true)
+                  case "$cname" in ""|cf-auto-proxy) continue ;; dokploy-postgres*) ;; dokploy*|coolify*) continue ;; esac
+                  case "$(echo "$cname" | tr '[:upper:]' '[:lower:]')" in *postgres*|*mysql*|*mariadb*|*mongo*|*redis*|*-db*|*_db*) ;; *) continue ;; esac
+                  (
+                    if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1' 2>/dev/null; then
+                      root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
+                      [ -n "$root_pw" ] && sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
+                    elif sudo docker exec "$cid" sh -c 'command -v pg_dumpall >/dev/null 2>&1' 2>/dev/null; then
+                      pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
+                      for _try in 1 2 3; do
+                        sudo docker exec "$cid" psql -U "${pg_user:-postgres}" -c "CHECKPOINT;" >/dev/null 2>&1 || true
+                        sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
+                        if sudo test -s "/etc/dokploy/_live_dumps/${cname}.sql"; then
+                          echo "[P2P-HANDOFF] Verified PG dump OK: ${cname} ($(sudo wc -c < "/etc/dokploy/_live_dumps/${cname}.sql") bytes)"
+                          break
+                        fi
+                        echo "[P2P-HANDOFF][RETRY ${_try}/3] ${cname} dump empty — retrying (zero downtime)..."
+                        sleep 2
+                      done
+                    elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1' 2>/dev/null; then
+                      sudo docker exec "$cid" redis-cli SAVE >/dev/null 2>&1 || true
+                    fi
+                  ) &
+                done
+                wait
+                DK_CID=$(sudo docker ps -q --filter "label=com.docker.swarm.service.name=dokploy" | head -n1 || true)
+                [ -z "${DK_CID:-}" ] && DK_CID=$(sudo docker ps -q --filter "name=^/dokploy\." | head -n1 || true)
+                if [ -n "${DK_CID:-}" ]; then
+                  DK_TMP_ENV=$(mktemp)
+                  DK_ALL_ENV=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$DK_CID" 2>/dev/null || true)
+                  for sk in BETTER_AUTH_SECRET ENCRYPTION_KEY; do
+                    val=$(printf '%s\n' "$DK_ALL_ENV" | sed -n "s/^${sk}=//p" | head -n1)
+                    [ -n "$val" ] && printf '%s=%s\n' "$sk" "$val" >> "$DK_TMP_ENV"
+                    if ! grep -q "^${sk}=" "$DK_TMP_ENV" 2>/dev/null; then
+                      fpath=$(printf '%s\n' "$DK_ALL_ENV" | sed -n "s/^${sk}_FILE=//p" | head -n1)
+                      [ -z "$fpath" ] && [ "$sk" = "BETTER_AUTH_SECRET" ] && fpath="/run/secrets/dokploy-auth-secret"
+                      if [ -n "$fpath" ]; then
+                        fval=$(sudo docker exec "$DK_CID" sh -c "test -r '$fpath' && tr -d '\r\n' < '$fpath'" 2>/dev/null || true)
+                        [ -n "$fval" ] && printf '%s=%s\n' "$sk" "$fval" >> "$DK_TMP_ENV"
+                      fi
+                    fi
+                  done
+                  if [ -s "$DK_TMP_ENV" ]; then
+                    sudo cp "$DK_TMP_ENV" /etc/dokploy/_dokploy_auth_secret.env
+                    sudo chmod 600 /etc/dokploy/_dokploy_auth_secret.env 2>/dev/null || true
+                    echo "[P2P-HANDOFF] Saved Dokploy auth secrets: $(cut -d= -f1 "$DK_TMP_ENV" | tr '\n' ' ')"
+                  fi
+                  rm -f "$DK_TMP_ENV"
+                fi
                 echo "[P2P-HANDOFF] Creating local snapshot for direct transfer..."
                 if sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
                   --exclude='*.log' --exclude='*.log.*' --exclude='*/wp-content/cache/*' \
                   --exclude='*/.cache/*' --exclude='*/tmp/*' --exclude='*/node_modules/.cache/*' \
                   -cpf "$P2P_SNAP" /etc/dokploy /var/lib/docker/volumes 2>/dev/null && [ -s "$P2P_SNAP" ]; then
                   cat << 'P2PEOF' > /tmp/cf_router/p2p_server.py
-                  import http.server, os, sys
+          import http.server, os, sys
 
-                  PORT = 9991
-                  TOKEN = sys.argv[1]
-                  SNAP_PATH = sys.argv[2]
-                  ACK_FILE = "/tmp/cf_router/p2p_ack"
-                  BASE = f"/_p2p_handoff_{TOKEN}"
+          PORT = 9991
+          TOKEN = sys.argv[1]
+          SNAP_PATH = sys.argv[2]
+          ACK_FILE = "/tmp/cf_router/p2p_ack"
+          BASE = f"/_p2p_handoff_{TOKEN}"
 
-                  class Handler(http.server.BaseHTTPRequestHandler):
-                      def _auth(self):
-                          return self.headers.get("X-Handoff-Token", "") == TOKEN
-                      def log_message(self, fmt, *args):
-                          pass
-                      def do_GET(self):
-                          if not self._auth():
-                              self.send_response(403); self.end_headers(); return
-                          if self.path == f"{BASE}/health":
-                              self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
-                          if self.path == f"{BASE}/snapshot.tar.zst" and os.path.exists(SNAP_PATH):
-                              sz = os.path.getsize(SNAP_PATH)
-                              self.send_response(200)
-                              self.send_header("Content-Type", "application/zstd")
-                              self.send_header("Content-Length", str(sz))
-                              self.end_headers()
-                              with open(SNAP_PATH, "rb") as f:
-                                  while True:
-                                      buf = f.read(4 * 1024 * 1024)
-                                      if not buf:
-                                          break
-                                      self.wfile.write(buf)
-                              return
-                          self.send_response(404); self.end_headers()
-                      def do_POST(self):
-                          if not self._auth():
-                              self.send_response(403); self.end_headers(); return
-                          if self.path == f"{BASE}/ack":
-                              with open(ACK_FILE, "w") as af:
-                                  af.write("ok")
-                              self.send_response(200); self.end_headers(); self.wfile.write(b"acked"); return
-                          self.send_response(404); self.end_headers()
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def _auth(self):
+                  return self.headers.get("X-Handoff-Token", "") == TOKEN
+              def log_message(self, fmt, *args):
+                  pass
+              def do_GET(self):
+                  if not self._auth():
+                      self.send_response(403); self.end_headers(); return
+                  if self.path == f"{BASE}/health":
+                      self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
+                  if self.path == f"{BASE}/snapshot.tar.zst" and os.path.exists(SNAP_PATH):
+                      sz = os.path.getsize(SNAP_PATH)
+                      self.send_response(200)
+                      self.send_header("Content-Type", "application/zstd")
+                      self.send_header("Content-Length", str(sz))
+                      self.end_headers()
+                      with open(SNAP_PATH, "rb") as f:
+                          while True:
+                              buf = f.read(4 * 1024 * 1024)
+                              if not buf:
+                                  break
+                              self.wfile.write(buf)
+                      return
+                  self.send_response(404); self.end_headers()
+              def do_POST(self):
+                  if not self._auth():
+                      self.send_response(403); self.end_headers(); return
+                  if self.path == f"{BASE}/ack":
+                      with open(ACK_FILE, "w") as af:
+                          af.write("ok")
+                      self.send_response(200); self.end_headers(); self.wfile.write(b"acked"); return
+                  self.send_response(404); self.end_headers()
 
-                  http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+          http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
           P2PEOF
                   python3 /tmp/cf_router/p2p_server.py "$P2P_TOK" "$P2P_SNAP" >/dev/null 2>&1 &
                   echo $! > /tmp/cf_router/p2p_server.pid
                   touch /tmp/cf_router/p2p_active
                   python3 - "$P2P_TOK" << 'NGXEOF'
-                  import sys
-                  tok = sys.argv[1]
-                  path = "/tmp/cf_router/nginx.conf"
-                  txt = open(path, "r", encoding="utf-8").read()
-                  lines = [
-                      "",
-                      f"              location = /_p2p_handoff_{tok}/health {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; }}",
-                      f"              location = /_p2p_handoff_{tok}/snapshot.tar.zst {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; proxy_buffering off; proxy_read_timeout 900s; }}",
-                      f"              location = /_p2p_handoff_{tok}/ack {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; }}",
-                      "",
-                  ]
-                  marker = "location / {"
-                  if marker in txt:
-                      txt = txt.replace(marker, "\n".join(lines) + "              " + marker, 1)
-                      open(path, "w", encoding="utf-8").write(txt)
+          import sys
+          tok = sys.argv[1]
+          path = "/tmp/cf_router/nginx.conf"
+          txt = open(path, "r", encoding="utf-8").read()
+          lines = [
+              "",
+              f"              location = /_p2p_handoff_{tok}/health {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; }}",
+              f"              location = /_p2p_handoff_{tok}/snapshot.tar.zst {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; proxy_buffering off; proxy_read_timeout 900s; }}",
+              f"              location = /_p2p_handoff_{tok}/ack {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; }}",
+              "",
+          ]
+          marker = "location / {"
+          if marker in txt:
+              txt = txt.replace(marker, "\n".join(lines) + "              " + marker, 1)
+              open(path, "w", encoding="utf-8").write(txt)
           NGXEOF
                   if sudo docker exec cf-auto-proxy nginx -t >/dev/null 2>&1; then
                     sudo docker exec cf-auto-proxy nginx -s reload >/dev/null 2>&1 || true
