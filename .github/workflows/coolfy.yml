@@ -192,7 +192,8 @@ jobs:
                   hdr_fd, hdr_path = tempfile.mkstemp(prefix="gh_hdr_")
                   os.close(hdr_fd)
                   try:
-                      cmd = ["curl", "-sSL", "--http2", "-D", hdr_path, "-w", "\n%{http_code}", "-X", method,
+                      tmo = "300" if file_path is not None else "45"
+                      cmd = ["curl", "-sSL", "--http2", "--connect-timeout", "10", "--max-time", tmo, "-D", hdr_path, "-w", "\n%{http_code}", "-X", method,
                              "-H", f"Authorization: Bearer {token}", "-H", f"Accept: {accept}", "-H", "X-GitHub-Api-Version: 2022-11-28"]
                       if etag_entry and etag_entry.get("etag"):
                           cmd.extend(["-H", f"If-None-Match: {etag_entry['etag']}"])
@@ -237,7 +238,7 @@ jobs:
                       if wait is None:
                           wait = min(300, 20 * (2 ** attempt))
                       wait = min(360, max(5, wait))
-                      print(f"[RATE-LIMIT] GitHub API {code} on {method} {url.split('?')[0]} — retry {attempt+1}/6 in {wait}s (rem={hdrs.get('x-ratelimit-remaining', '?')})")
+                      print(f"[RATE-LIMIT] GitHub API {code} on {method} {url.split('?')[0]} — retry {attempt+1}/6 in {wait}s (rem={hdrs.get('x-ratelimit-remaining', '?')})", flush=True)
                       _time.sleep(wait)
                       continue
                   return r
@@ -326,7 +327,7 @@ jobs:
           def download_direct_url(repo, tag, fname, out_p):
               direct_url = f"https://github.com/{repo}/releases/download/{tag}/{fname}"
               tmp_p = out_p + ".part"
-              dl = subprocess.run(["curl", "-fsSL", "--http2"] + curl_opts() + ["-o", tmp_p, direct_url], capture_output=True, text=True)
+              dl = subprocess.run(["curl", "-fsSL", "--http2", "--connect-timeout", "10", "--max-time", "180"] + curl_opts() + ["-o", tmp_p, direct_url], capture_output=True, text=True)
               if dl.returncode == 0 and os.path.exists(tmp_p) and os.path.getsize(tmp_p) > 0:
                   os.replace(tmp_p, out_p)
                   return os.path.getsize(out_p)
@@ -340,7 +341,7 @@ jobs:
                   if sz > 0:
                       return sz
               tmp_p = out_p + ".part"
-              dl = subprocess.run(["curl", "-fsSL", "--http2", "-H", f"Authorization: Bearer {token}", "-H", "Accept: application/octet-stream"] + curl_opts() + ["-o", tmp_p, asset_url], capture_output=True, text=True)
+              dl = subprocess.run(["curl", "-fsSL", "--http2", "--connect-timeout", "10", "--max-time", "180", "-H", f"Authorization: Bearer {token}", "-H", "Accept: application/octet-stream"] + curl_opts() + ["-o", tmp_p, asset_url], capture_output=True, text=True)
               if dl.returncode != 0:
                   if os.path.exists(tmp_p):
                       os.remove(tmp_p)
@@ -463,6 +464,7 @@ jobs:
           if mode == "download":
               os.makedirs(target_dir, exist_ok=True)
               dl_tag = TAG
+              print(f"[DL] Checking direct URL manifest for {dl_tag}...", flush=True)
               direct_v4 = os.path.join(target_dir, "vol_manifest.json")
               if download_direct_url(base_repo, dl_tag, "vol_manifest.json", direct_v4) > 0:
                   with open(direct_v4, "r") as f:
@@ -488,6 +490,7 @@ jobs:
                   if ok_direct and tasks:
                       print(f"Downloaded v4 snapshot via DIRECT URL (0 API calls, {len(tasks)} part(s), {total:,} bytes) from '{dl_tag}'")
                       sys.exit(0)
+              print(f"[DL] Fetching release metadata via API for {dl_tag}...", flush=True)
               r = api_req("GET", f"https://api.github.com/repos/{base_repo}/releases/tags/{dl_tag}", token, use_etag=True)
               if r.returncode != 0 and dl_tag != TAG_MAP["latest"]:
                   print(f"[ROLLBACK] Snapshot '{dl_tag}' not found — falling back to 'latest'.")
@@ -864,7 +867,10 @@ jobs:
           WAIT_PIDS+=($!)
 
           if [ "$ENABLE_SYNC" = "true" ]; then
-            sudo rm -rf /tmp/hist_parts && sudo mv /tmp/restore_parts /tmp/hist_parts 2>/dev/null || sudo rm -rf /tmp/restore_parts && mkdir -p /tmp/restore_parts
+            sudo rm -rf /tmp/hist_parts
+            sudo mv /tmp/restore_parts /tmp/hist_parts 2>/dev/null || true
+            sudo rm -rf /tmp/restore_parts
+            mkdir -p /tmp/restore_parts
             if [ -n "${HANDOFF_URL:-}" ] && [ -n "${HANDOFF_TOKEN:-}" ]; then
               echo "[P2P-HANDOFF] Attempting direct transfer from old runner (${HANDOFF_URL})..."
               nohup bash -c '
@@ -892,7 +898,7 @@ jobs:
                 fi
                 if [ "$P2P_OK" = "0" ] && [ -n "${GH_TOKEN:-}" ] && [ -n "${GH_REPO:-}" ]; then
                   python3 /tmp/gh_release_sync.py check_token /tmp || echo "[WARN] BACKUP_GH_TOKEN may be expired/invalid — check token!"
-                  python3 /tmp/gh_release_sync.py download /tmp/restore_parts
+                  python3 -u /tmp/gh_release_sync.py download /tmp/restore_parts
                   echo $? > /tmp/restore_parts/dl_rc
                 elif [ "$P2P_OK" = "0" ]; then
                   echo "1" > /tmp/restore_parts/dl_rc
@@ -900,7 +906,7 @@ jobs:
               ' _ "$HANDOFF_URL" "$HANDOFF_TOKEN" >/tmp/restore_parts/dl.log 2>&1 &
             elif [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ]; then
               python3 /tmp/gh_release_sync.py check_token /tmp || echo "[WARN] BACKUP_GH_TOKEN may be expired/invalid — check token!"
-              nohup bash -c 'set +e; python3 /tmp/gh_release_sync.py download /tmp/restore_parts; echo $? > /tmp/restore_parts/dl_rc' >/tmp/restore_parts/dl.log 2>&1 &
+              nohup bash -c 'set +e; python3 -u /tmp/gh_release_sync.py download /tmp/restore_parts; echo $? > /tmp/restore_parts/dl_rc' >/tmp/restore_parts/dl.log 2>&1 &
             fi
           fi
           wait "${WAIT_PIDS[@]}"
@@ -987,8 +993,14 @@ jobs:
               EL_W=$((NOW_W - WAIT_START))
               if [ $((NOW_W - LAST_LOG_EPOCH)) -ge 10 ]; then
                 LAST_LOG_EPOCH="$NOW_W"
-                LAST_LINE=$(tail -n 1 /tmp/restore_parts/dl.log 2>/dev/null || echo "starting...")
+                LAST_LINE=$(tail -n 1 /tmp/restore_parts/dl.log 2>/dev/null || true)
+                [ -z "$LAST_LINE" ] && LAST_LINE="downloading / waiting for response..."
                 echo "[WAIT ${EL_W}s] ${LAST_LINE}"
+              fi
+              if [ "$EL_W" -ge 15 ] && [ ! -f /tmp/restore_parts/dl.log ]; then
+                echo "[WAIT][WARN] No dl.log found after 15s — assuming no background download is running."
+                echo "2" > /tmp/restore_parts/dl_rc
+                break
               fi
               if [ "$EL_W" -ge 300 ]; then
                 echo "[WAIT][TIMEOUT] Pre-fetch did not finish in 300s — dumping dl.log and continuing:"
