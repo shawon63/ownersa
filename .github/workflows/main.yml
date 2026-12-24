@@ -201,7 +201,8 @@ jobs:
                   hdr_fd, hdr_path = tempfile.mkstemp(prefix="gh_hdr_")
                   os.close(hdr_fd)
                   try:
-                      cmd = ["curl", "-sSL", "--http2", "-D", hdr_path, "-w", "\n%{http_code}", "-X", method,
+                      tmo = "300" if file_path is not None else "45"
+                      cmd = ["curl", "-sSL", "--http2", "--connect-timeout", "10", "--max-time", tmo, "-D", hdr_path, "-w", "\n%{http_code}", "-X", method,
                              "-H", f"Authorization: Bearer {token}", "-H", f"Accept: {accept}", "-H", "X-GitHub-Api-Version: 2022-11-28"]
                       if etag_entry and etag_entry.get("etag"):
                           cmd.extend(["-H", f"If-None-Match: {etag_entry['etag']}"])
@@ -246,7 +247,7 @@ jobs:
                       if wait is None:
                           wait = min(300, 20 * (2 ** attempt))
                       wait = min(360, max(5, wait))
-                      print(f"[RATE-LIMIT] GitHub API {code} on {method} {url.split('?')[0]} — retry {attempt+1}/6 in {wait}s (rem={hdrs.get('x-ratelimit-remaining', '?')})")
+                      print(f"[RATE-LIMIT] GitHub API {code} on {method} {url.split('?')[0]} — retry {attempt+1}/6 in {wait}s (rem={hdrs.get('x-ratelimit-remaining', '?')})", flush=True)
                       _time.sleep(wait)
                       continue
                   return r
@@ -337,7 +338,7 @@ jobs:
               # Private repos return 404/403 here; callers fall back to API asset URL.
               direct_url = f"https://github.com/{repo}/releases/download/{tag}/{fname}"
               tmp_p = out_p + ".part"
-              dl = subprocess.run(["curl", "-fsSL", "--http2"] + curl_opts() + ["-o", tmp_p, direct_url], capture_output=True, text=True)
+              dl = subprocess.run(["curl", "-fsSL", "--http2", "--connect-timeout", "10", "--max-time", "180"] + curl_opts() + ["-o", tmp_p, direct_url], capture_output=True, text=True)
               if dl.returncode == 0 and os.path.exists(tmp_p) and os.path.getsize(tmp_p) > 0:
                   os.replace(tmp_p, out_p)
                   return os.path.getsize(out_p)
@@ -351,7 +352,7 @@ jobs:
                   if sz > 0:
                       return sz
               tmp_p = out_p + ".part"
-              dl = subprocess.run(["curl", "-fsSL", "--http2", "-H", f"Authorization: Bearer {token}", "-H", "Accept: application/octet-stream"] + curl_opts() + ["-o", tmp_p, asset_url], capture_output=True, text=True)
+              dl = subprocess.run(["curl", "-fsSL", "--http2", "--connect-timeout", "10", "--max-time", "180", "-H", f"Authorization: Bearer {token}", "-H", "Accept: application/octet-stream"] + curl_opts() + ["-o", tmp_p, asset_url], capture_output=True, text=True)
               if dl.returncode != 0:
                   if os.path.exists(tmp_p):
                       os.remove(tmp_p)
@@ -476,6 +477,7 @@ jobs:
               dl_tag = TAG
               # Zero-API-call fast path: try direct release download URLs first (public repos).
               # For private repos, direct URL returns 404 and we seamlessly fall back to ETag-cached REST API.
+              print(f"[DL] Checking direct URL manifest for {dl_tag}...", flush=True)
               direct_v4 = os.path.join(target_dir, "vol_manifest.json")
               if download_direct_url(base_repo, dl_tag, "vol_manifest.json", direct_v4) > 0:
                   with open(direct_v4, "r") as f:
@@ -501,6 +503,7 @@ jobs:
                   if ok_direct and tasks:
                       print(f"Downloaded v4 snapshot via DIRECT URL (0 API calls, {len(tasks)} part(s), {total:,} bytes) from '{dl_tag}'")
                       sys.exit(0)
+              print(f"[DL] Fetching release metadata via API for {dl_tag}...", flush=True)
               r = api_req("GET", f"https://api.github.com/repos/{base_repo}/releases/tags/{dl_tag}", token, use_etag=True)
               if r.returncode != 0 and dl_tag != TAG_MAP["latest"]:
                   print(f"[ROLLBACK] Snapshot '{dl_tag}' not found — falling back to 'latest'.")
@@ -903,7 +906,7 @@ jobs:
                 fi
                 if [ "$P2P_OK" = "0" ] && [ -n "${GH_TOKEN:-}" ] && [ -n "${GH_REPO:-}" ]; then
                   python3 /tmp/gh_release_sync.py check_token /tmp || echo "[WARN] BACKUP_GH_TOKEN may be expired/invalid — check token!"
-                  python3 /tmp/gh_release_sync.py download /tmp/restore_parts
+                  python3 -u /tmp/gh_release_sync.py download /tmp/restore_parts
                   echo $? > /tmp/restore_parts/dl_rc
                 elif [ "$P2P_OK" = "0" ]; then
                   echo "1" > /tmp/restore_parts/dl_rc
@@ -911,7 +914,7 @@ jobs:
               ' _ "$HANDOFF_URL" "$HANDOFF_TOKEN" >/tmp/restore_parts/dl.log 2>&1 &
             elif [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ]; then
               python3 /tmp/gh_release_sync.py check_token /tmp || echo "[WARN] BACKUP_GH_TOKEN may be expired/invalid — check token!"
-              nohup bash -c 'set +e; python3 /tmp/gh_release_sync.py download /tmp/restore_parts; echo $? > /tmp/restore_parts/dl_rc' >/tmp/restore_parts/dl.log 2>&1 &
+              nohup bash -c 'set +e; python3 -u /tmp/gh_release_sync.py download /tmp/restore_parts; echo $? > /tmp/restore_parts/dl_rc' >/tmp/restore_parts/dl.log 2>&1 &
             fi
           fi
           wait "${WAIT_PIDS[@]}"
@@ -967,8 +970,14 @@ jobs:
               EL_W=$((NOW_W - WAIT_START))
               if [ $((NOW_W - LAST_LOG_EPOCH)) -ge 10 ]; then
                 LAST_LOG_EPOCH="$NOW_W"
-                LAST_LINE=$(tail -n 1 /tmp/restore_parts/dl.log 2>/dev/null || echo "starting...")
+                LAST_LINE=$(tail -n 1 /tmp/restore_parts/dl.log 2>/dev/null || true)
+                [ -z "$LAST_LINE" ] && LAST_LINE="downloading / waiting for response..."
                 echo "[WAIT ${EL_W}s] ${LAST_LINE}"
+              fi
+              if [ "$EL_W" -ge 15 ] && [ ! -f /tmp/restore_parts/dl.log ]; then
+                echo "[WAIT][WARN] No dl.log found after 15s — assuming no background download is running."
+                echo "2" > /tmp/restore_parts/dl_rc
+                break
               fi
               if [ "$EL_W" -ge 300 ]; then
                 echo "[WAIT][TIMEOUT] Pre-fetch did not finish in 300s — dumping dl.log and continuing:"
@@ -1031,11 +1040,69 @@ jobs:
               sudo systemctl start containerd docker
             fi
 
+            # If zero-downtime hot clone (dokploy-postgres.base.tar) exists, extract it directly into the volume BEFORE install.sh boots Postgres!
+            HOT_CLONE_OK="0"
+            if sudo test -s /etc/dokploy/_live_dumps/dokploy-postgres.base.tar; then
+              DK_PG_VOL=$(sudo find /var/lib/docker/volumes -maxdepth 1 -type d -name "*dokploy-postgres*" | head -n1 || true)
+              if [ -z "$DK_PG_VOL" ]; then
+                DK_PG_VOL="/var/lib/docker/volumes/dokploy-postgres-database"
+                sudo mkdir -p "${DK_PG_VOL}/_data"
+              fi
+              echo "[RESTORE] Applying zero-downtime hot clone (dokploy-postgres.base.tar) into ${DK_PG_VOL}/_data..."
+              sudo rm -rf "${DK_PG_VOL}/_data" && sudo mkdir -p "${DK_PG_VOL}/_data"
+              if sudo tar --numeric-owner -xf /etc/dokploy/_live_dumps/dokploy-postgres.base.tar -C "${DK_PG_VOL}/_data"; then
+                sudo chmod 700 "${DK_PG_VOL}/_data" 2>/dev/null || true
+                sudo rm -f /etc/dokploy/_live_dumps/dokploy-postgres.base.tar /etc/dokploy/_live_dumps/dokploy-postgres.sql
+                HOT_CLONE_OK="1"
+                echo "[RESTORE] Hot clone extracted OK — skipping dokploy-postgres SQL import!"
+              else
+                echo "[RESTORE][WARN] Hot clone tar extraction failed — will fall back to SQL dump!"
+              fi
+            fi
+
+            # Start cf-auto-proxy & cloudflared right away so the panel & tunnel connect fast
+            sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
+            sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
+              -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
+              nginx:alpine >/dev/null &
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+            echo $! > /tmp/cf_router/cloudflared.pid
+
             # Re-init Swarm for new runner IP while preserving all images, containers & volumes!
             if [ "$DOKPLOY_VER" = "latest" ] || [ "$DOKPLOY_VER" = "canary" ]; then
               curl -sSL https://dokploy.com/install.sh | sudo DOKPLOY_VERSION="$DOKPLOY_VER" ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
             else
               curl -fsSL "https://github.com/Dokploy/dokploy/releases/download/${DOKPLOY_VER}/install.sh" | sudo ADVERTISE_ADDR="$ADVERTISE_ADDR" sh
+            fi
+
+            # Wait for dokploy-postgres to be ready FIRST before syncing secrets or restoring SQL dumps!
+            PG_CID=""
+            for _ in $(seq 1 45); do
+              PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+              if [ -n "$PG_CID" ] && sudo docker exec "$PG_CID" pg_isready -U dokploy >/dev/null 2>&1; then
+                break
+              fi
+              sleep 1
+            done
+
+            # Sync newly generated Swarm postgres secret with restored dokploy-postgres volume
+            if [ -n "${PG_CID:-}" ]; then
+              sudo docker exec "$PG_CID" sh -c 'PF=$(ls /run/secrets/*postgres* 2>/dev/null | head -n1); [ -n "$PF" ] && PW=$(tr -d "\r\n" < "$PF") && [ -n "$PW" ] && { psql -U dokploy -d dokploy -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || psql -U postgres -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || true; }' || true
+              # Restore dokploy-postgres verified SQL dump if hot clone was not used
+              if [ "$HOT_CLONE_OK" != "1" ] && sudo test -s /etc/dokploy/_live_dumps/dokploy-postgres.sql; then
+                echo "[RESTORE] Importing dokploy-postgres SQL dump..."
+                if sudo cat /etc/dokploy/_live_dumps/dokploy-postgres.sql | timeout 60 sudo docker exec -e PGOPTIONS="-c lock_timeout=5000" -i "$PG_CID" psql -U dokploy -d dokploy >/tmp/dokploy_db_restore.log 2>&1; then
+                  UCNT=$(sudo docker exec "$PG_CID" psql -U dokploy -d dokploy -tAc 'SELECT count(*) FROM "user";' 2>/dev/null | tr -d " \r\n" || echo "?")
+                  echo "[RESTORE] dokploy-postgres restored OK! (users=${UCNT})"
+                else
+                  echo "[RESTORE][WARN] dokploy-postgres psql import returned non-zero:"
+                  tail -n 10 /tmp/dokploy_db_restore.log 2>/dev/null || true
+                fi
+                sudo rm -f /etc/dokploy/_live_dumps/dokploy-postgres.sql
+              else
+                UCNT=$(sudo docker exec "$PG_CID" psql -U dokploy -d dokploy -tAc 'SELECT count(*) FROM "user";' 2>/dev/null | tr -d " \r\n" || echo "?")
+                echo "[RESTORE] dokploy-postgres active (hot_clone=${HOT_CLONE_OK}, users=${UCNT})"
+              fi
             fi
 
             if sudo test -d /etc/dokploy/compose; then
@@ -1055,17 +1122,29 @@ jobs:
               wait
             fi
 
+            # Restore remaining app DB live dumps (skipping dokploy-postgres already handled above)
             if sudo test -d /etc/dokploy/_live_dumps && [ -n "$(sudo ls -A /etc/dokploy/_live_dumps 2>/dev/null)" ]; then
+              echo "[RESTORE] Importing app DB live dumps..."
               for dump in $(sudo find /etc/dokploy/_live_dumps -maxdepth 1 -name '*.sql' -size +0c 2>/dev/null); do
                 cname=$(basename "$dump" .sql)
+                case "$cname" in dokploy-postgres*) continue ;; esac
                 cid=$(sudo docker ps -q --filter "name=^/${cname}$" | head -n1 || true)
-                [ -z "$cid" ] && case "$cname" in dokploy-postgres*) cid=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true) ;; esac
                 [ -z "$cid" ] && continue
                 if sudo docker exec "$cid" sh -c 'command -v mariadb >/dev/null 2>&1 || command -v mysql >/dev/null 2>&1'; then
                   root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
-                  [ -n "$root_pw" ] && timeout 30 sudo docker exec -i "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb -uroot 2>/dev/null || MYSQL_PWD='$root_pw' mysql -uroot" < "$dump" >/dev/null 2>&1 || true
+                  if [ -n "$root_pw" ]; then
+                    for _ in $(seq 1 20); do
+                      timeout 5 sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-admin ping -uroot --silent 2>/dev/null || MYSQL_PWD='$root_pw' mysqladmin ping -uroot --silent 2>/dev/null" && break
+                      sleep 0.5
+                    done
+                    timeout 30 sudo docker exec -i "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb -uroot 2>/dev/null || MYSQL_PWD='$root_pw' mysql -uroot" < "$dump" >/dev/null 2>&1 || true
+                  fi
                 elif sudo docker exec "$cid" sh -c 'command -v psql >/dev/null 2>&1'; then
                   pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
+                  for _ in $(seq 1 20); do
+                    timeout 5 sudo docker exec "$cid" pg_isready -U "${pg_user:-postgres}" >/dev/null 2>&1 && break
+                    sleep 0.5
+                  done
                   timeout 30 sudo docker exec -e PGOPTIONS="-c lock_timeout=5000" -i "$cid" psql -U "${pg_user:-postgres}" -d postgres < "$dump" >/dev/null 2>&1 || true
                 fi
               done
@@ -1085,15 +1164,7 @@ jobs:
               done
               sudo rm -rf /etc/dokploy/_live_dumps
             fi
-            # Sync newly generated Swarm postgres secret with restored dokploy-postgres volume (AFTER live_dumps)
-            PG_CID=""
-            for _ in $(seq 1 30); do
-              PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
-              [ -n "$PG_CID" ] && sudo docker exec "$PG_CID" pg_isready -U dokploy >/dev/null 2>&1 && break
-              sleep 1
-            done
             if [ -n "${PG_CID:-}" ]; then
-              sudo docker exec "$PG_CID" sh -c 'PW=$(tr -d "\r\n" < "$(ls /run/secrets/*postgres* 2>/dev/null | head -n1)"); [ -n "$PW" ] && { psql -U dokploy -d dokploy -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || psql -U postgres -c "ALTER USER dokploy WITH PASSWORD '\''$PW'\'';" >/dev/null 2>&1 || true; }' || true
               ENV_ARGS=()
               SECRET_UPDATED=0
               if sudo test -s /etc/dokploy/_dokploy_auth_secret.env; then
@@ -1139,12 +1210,16 @@ jobs:
             done
           fi
 
-          sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
-          sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
-            -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
-            nginx:alpine >/dev/null
-          nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
-          echo $! > /tmp/cf_router/cloudflared.pid
+          if ! sudo docker ps -q --filter "name=^/cf-auto-proxy$" | grep -q .; then
+            sudo docker rm -f cf-auto-proxy >/dev/null 2>&1 || true
+            sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
+              -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
+              nginx:alpine >/dev/null
+          fi
+          if [ ! -f /tmp/cf_router/cloudflared.pid ] || ! kill -0 "$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null)" 2>/dev/null; then
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+            echo $! > /tmp/cf_router/cloudflared.pid
+          fi
           sudo docker ps --format "table {{.Names}}\t{{.Status}}"
 
       - name: Run Auto-Router, WordPress Patcher & Realtime Full-Engine Sync
@@ -1279,7 +1354,7 @@ jobs:
           get_data_hash() {
             sudo find /var/lib/docker/volumes /etc/dokploy -maxdepth 5 \
               -not -path '*/_live_dumps/*' -not -path '*/_container_diffs/*' \
-              -not -path '*/pg_wal/*' -not -path '*/pg_stat*' -not -path '*/coolify-redis/*' \
+              -not -path '*/pg_wal/*' -not -path '*/pg_stat*' -not -path '*/dokploy-redis/*' \
               -not -name '*.log' -printf '%p:%s:%T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}'
           }
 
@@ -1302,12 +1377,17 @@ jobs:
             echo "[SYNC-BACKUP:${why}] Creating full-engine snapshot (/var/lib/docker + /etc/dokploy)..."
 
             sudo rm -rf /etc/dokploy/_live_dumps && sudo mkdir -p /etc/dokploy/_live_dumps
+            BK_PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+            if [ -n "$BK_PG_CID" ]; then
+              sudo docker exec "$BK_PG_CID" psql -U dokploy -d dokploy -c "CHECKPOINT;" >/dev/null 2>&1 || true
+              sudo docker exec "$BK_PG_CID" pg_dump -U dokploy -d dokploy --clean --if-exists --no-owner --no-acl 2>/dev/null | sudo tee /etc/dokploy/_live_dumps/dokploy-postgres.sql >/dev/null || true
+              UCNT=$(sudo docker exec "$BK_PG_CID" psql -U dokploy -d dokploy -tAc 'SELECT count(*) FROM "user";' 2>/dev/null | tr -d " \r\n" || echo "?")
+              echo "[SYNC-BACKUP] Dumped dokploy-postgres ($(sudo stat -c%s /etc/dokploy/_live_dumps/dokploy-postgres.sql 2>/dev/null || echo 0) bytes, users=${UCNT})"
+            fi
             for cid in $(sudo docker ps -q 2>/dev/null); do
               cname=$(sudo docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||' || true)
               case "$cname" in
-                ""|cf-auto-proxy) continue ;;
-                dokploy-postgres*) ;;
-                dokploy*|coolify*) continue ;;
+                ""|cf-auto-proxy|dokploy*|coolify*) continue ;;
               esac
               case "$(echo "$cname" | tr '[:upper:]' '[:lower:]')" in
                 *postgres*|*mysql*|*mariadb*|*mongo*|*redis*|*-db*|*_db*) ;;
@@ -1796,10 +1876,46 @@ jobs:
                 sync
                 echo "[P2P-HANDOFF] Dumping live databases (dokploy-postgres + all app DBs) & auth secrets for exact A-to-Z transfer..."
                 sudo rm -rf /etc/dokploy/_live_dumps && sudo mkdir -p /etc/dokploy/_live_dumps
+                DK_PG_CID=$(sudo docker ps -q --filter "name=dokploy-postgres" | head -n1 || true)
+                if [ -n "$DK_PG_CID" ]; then
+                  LIVE_UCNT=$(sudo docker exec "$DK_PG_CID" psql -U dokploy -d dokploy -tAc 'SELECT count(*) FROM "user";' 2>/dev/null | tr -d " \r\n" || echo "0")
+                  BASE_OK=0
+                  if sudo docker exec "$DK_PG_CID" sh -c "command -v pg_basebackup >/dev/null 2>&1" 2>/dev/null; then
+                    echo "[P2P-HANDOFF] Trying zero-downtime hot clone (pg_basebackup) on dokploy-postgres..."
+                    if timeout 90 sudo docker exec "$DK_PG_CID" pg_basebackup -U dokploy -D - -F t -X fetch -c fast >/tmp/_dokploy_base.tar 2>/dev/null && [ -s /tmp/_dokploy_base.tar ]; then
+                      sudo mv /tmp/_dokploy_base.tar /etc/dokploy/_live_dumps/dokploy-postgres.base.tar
+                      echo "[P2P-HANDOFF] Hot clone OK! dokploy-postgres.base.tar ($(sudo stat -c%s /etc/dokploy/_live_dumps/dokploy-postgres.base.tar) bytes, users=${LIVE_UCNT})"
+                      BASE_OK=1
+                    else
+                      rm -f /tmp/_dokploy_base.tar
+                    fi
+                  fi
+                  DUMP_OK=0
+                  for _try in 1 2 3; do
+                    sudo docker exec "$DK_PG_CID" psql -U dokploy -d dokploy -c "CHECKPOINT;" >/dev/null 2>&1 || true
+                    timeout 45 sudo docker exec "$DK_PG_CID" pg_dump -U dokploy -d dokploy --clean --if-exists --no-owner --no-acl 2>/dev/null | sudo tee /etc/dokploy/_live_dumps/dokploy-postgres.sql >/dev/null || true
+                    if sudo test -s /etc/dokploy/_live_dumps/dokploy-postgres.sql; then
+                      if [ "${LIVE_UCNT:-0}" -ge 1 ] 2>/dev/null; then
+                        if sudo grep -qE 'COPY public\."?user"?|INSERT INTO public\."?user"?' /etc/dokploy/_live_dumps/dokploy-postgres.sql 2>/dev/null; then
+                          DUMP_OK=1; break
+                        fi
+                      else
+                        DUMP_OK=1; break
+                      fi
+                    fi
+                    echo "[P2P-HANDOFF][RETRY ${_try}/3] dokploy-postgres dump incomplete — retrying (zero downtime)..."
+                    sleep 2
+                  done
+                  if [ "$DUMP_OK" = "1" ]; then
+                    echo "[P2P-HANDOFF] dokploy-postgres verified dump OK ($(sudo stat -c%s /etc/dokploy/_live_dumps/dokploy-postgres.sql) bytes, users=${LIVE_UCNT})"
+                  elif [ "$BASE_OK" = "0" ]; then
+                    echo "[P2P-HANDOFF][WARN] dokploy-postgres dump could not be verified (users=${LIVE_UCNT})"
+                  fi
+                fi
                 DUMP_PIDS=()
                 for cid in $(sudo docker ps -q 2>/dev/null); do
                   cname=$(sudo docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||' || true)
-                  case "$cname" in ""|cf-auto-proxy) continue ;; dokploy-postgres*) ;; dokploy*|coolify*) continue ;; esac
+                  case "$cname" in ""|cf-auto-proxy|dokploy*|coolify*) continue ;; esac
                   case "$(echo "$cname" | tr '[:upper:]' '[:lower:]')" in *postgres*|*mysql*|*mariadb*|*mongo*|*redis*|*-db*|*_db*) ;; *) continue ;; esac
                   (
                     if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1' 2>/dev/null; then
@@ -1807,16 +1923,8 @@ jobs:
                       [ -n "$root_pw" ] && timeout 45 sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
                     elif sudo docker exec "$cid" sh -c 'command -v pg_dumpall >/dev/null 2>&1' 2>/dev/null; then
                       pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
-                      for _try in 1 2 3; do
-                        sudo docker exec "$cid" psql -U "${pg_user:-postgres}" -c "CHECKPOINT;" >/dev/null 2>&1 || true
-                        timeout 45 sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
-                        if sudo test -s "/etc/dokploy/_live_dumps/${cname}.sql"; then
-                          echo "[P2P-HANDOFF] Verified PG dump OK: ${cname} ($(sudo stat -c%s "/etc/dokploy/_live_dumps/${cname}.sql") bytes)"
-                          break
-                        fi
-                        echo "[P2P-HANDOFF][RETRY ${_try}/3] ${cname} dump empty — retrying (zero downtime)..."
-                        sleep 2
-                      done
+                      sudo docker exec "$cid" psql -U "${pg_user:-postgres}" -c "CHECKPOINT;" >/dev/null 2>&1 || true
+                      timeout 45 sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
                     elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1' 2>/dev/null; then
                       timeout 15 sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
                     fi
@@ -1848,11 +1956,14 @@ jobs:
                   fi
                   rm -f "$DK_TMP_ENV"
                 fi
+                CORE_P2P="/etc/dokploy"
+                sudo test -f /root/.ssh/authorized_keys && CORE_P2P="$CORE_P2P /root/.ssh/authorized_keys"
+                for hk in /etc/ssh/ssh_host_*; do sudo test -f "$hk" && CORE_P2P="$CORE_P2P $hk"; done
                 echo "[P2P-HANDOFF] Creating local snapshot for direct transfer..."
                 if sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
                   --exclude='*.log' --exclude='*.log.*' --exclude='*/wp-content/cache/*' \
                   --exclude='*/.cache/*' --exclude='*/tmp/*' --exclude='*/node_modules/.cache/*' \
-                  -cpf "$P2P_SNAP" /etc/dokploy /var/lib/docker/volumes 2>/dev/null && [ -s "$P2P_SNAP" ]; then
+                  -cpf "$P2P_SNAP" $CORE_P2P /var/lib/docker/volumes 2>/dev/null && [ -s "$P2P_SNAP" ]; then
                   cat << 'P2PEOF' > /tmp/cf_router/p2p_server.py
           import http.server, os, sys
 
