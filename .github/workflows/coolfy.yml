@@ -1992,7 +1992,14 @@ jobs:
                 for _ in $(seq 1 120); do
                   if [ -f /tmp/cf_router/p2p_ack ]; then
                     echo "[P2P-HANDOFF] ACK received from new runner! Transfer complete."
-                    break
+                    [ -f /tmp/cf_router/p2p_server.pid ] && kill "$(cat /tmp/cf_router/p2p_server.pid)" 2>/dev/null || true
+                    sudo rm -f /tmp/cf_router/handoff_snapshot.tar.zst /tmp/cf_router/p2p_active
+                    echo "[24/7-RENEW] Stopping old cloudflared and exiting cleanly..."
+                    CF_PID=$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null || true)
+                    [ -n "$CF_PID" ] && kill "$CF_PID" 2>/dev/null || true
+                    sudo pkill -f cloudflared 2>/dev/null || true
+                    /tmp/notify.sh "Handoff Complete (Old Runner Stopped): ${PANEL_URL}" &
+                    break 2
                   fi
                   sleep 2
                 done
