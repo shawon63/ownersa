@@ -116,7 +116,7 @@ jobs:
           CACHE_DIR = "/tmp/cf_router"
           ID_CACHE_FILE = os.path.join(CACHE_DIR, "gh_id_cache.json")
           ETAG_CACHE_FILE = os.path.join(CACHE_DIR, "gh_etag_cache.json")
-          _CACHE_LOCK = threading.Lock()
+          _CACHE_LOCK = threading.RLock()
           _ID_CACHE = None
           _ETAG_CACHE = None
 
@@ -1796,6 +1796,7 @@ jobs:
                 sync
                 echo "[P2P-HANDOFF] Dumping live databases (dokploy-postgres + all app DBs) & auth secrets for exact A-to-Z transfer..."
                 sudo rm -rf /etc/dokploy/_live_dumps && sudo mkdir -p /etc/dokploy/_live_dumps
+                DUMP_PIDS=()
                 for cid in $(sudo docker ps -q 2>/dev/null); do
                   cname=$(sudo docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||' || true)
                   case "$cname" in ""|cf-auto-proxy) continue ;; dokploy-postgres*) ;; dokploy*|coolify*) continue ;; esac
@@ -1820,8 +1821,9 @@ jobs:
                       timeout 15 sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
                     fi
                   ) &
+                  DUMP_PIDS+=($!)
                 done
-                wait
+                [ "${#DUMP_PIDS[@]}" -gt 0 ] && wait "${DUMP_PIDS[@]}"
                 DK_CID=$(sudo docker ps -q --filter "label=com.docker.swarm.service.name=dokploy" | head -n1 || true)
                 [ -z "${DK_CID:-}" ] && DK_CID=$(sudo docker ps -q --filter "name=^/dokploy\." | head -n1 || true)
                 if [ -n "${DK_CID:-}" ]; then
@@ -2008,7 +2010,7 @@ jobs:
             echo "[24/7-RENEW] Rolling overlap already synced & handed off — exiting cleanly."
             exit 0
           fi
-          if [ "$JOB_STATUS" != "failure" ] && [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ] && [ -x /tmp/run_backup.sh ]; then
+          if [ "$JOB_STATUS" != "failure" ] && [ "$JOB_STATUS" != "cancelled" ] && [ "$ENABLE_SYNC" = "true" ] && [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ] && [ -x /tmp/run_backup.sh ]; then
             /tmp/run_backup.sh "shutdown" || true
           fi
           if [ "$AUTO_RENEW" = "true" ] && [ "$JOB_STATUS" != "cancelled" ]; then
