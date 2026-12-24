@@ -1121,7 +1121,7 @@ jobs:
               fi
             fi
             echo "=== FULL-ENGINE RESTORE COMPLETE in $(($(date +%s) - t0))s! ==="
-          elif [ "$ENABLE_SYNC" = "true" ]; then
+          elif [ "$ENABLE_SYNC" = "true" ] && [ "$(cat /tmp/restore_parts/dl_rc 2>/dev/null || echo 1)" != "2" ]; then
             echo "[FATAL] Backup sync is ON but snapshot restore did not complete (rate limit / token / download failure)."
             echo "[FATAL] Refusing fresh install so existing backup is not overwritten. Fix token/rate limit and re-run, or restore prev-1."
             cat /tmp/restore_parts/dl.log 2>/dev/null | tail -n 20 || true
