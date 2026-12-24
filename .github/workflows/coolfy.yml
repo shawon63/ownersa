@@ -1799,68 +1799,68 @@ jobs:
                   --exclude='*/.cache/*' --exclude='*/tmp/*' --exclude='*/node_modules/.cache/*' --exclude='/data/coolify/backups/*' \
                   -cpf "$P2P_SNAP" $CORE_P2P /var/lib/docker/volumes 2>/dev/null && [ -s "$P2P_SNAP" ]; then
                   cat << 'P2PEOF' > /tmp/cf_router/p2p_server.py
-                  import http.server, os, sys
+          import http.server, os, sys
 
-                  PORT = 9991
-                  TOKEN = sys.argv[1]
-                  SNAP_PATH = sys.argv[2]
-                  ACK_FILE = "/tmp/cf_router/p2p_ack"
-                  BASE = f"/_p2p_handoff_{TOKEN}"
+          PORT = 9991
+          TOKEN = sys.argv[1]
+          SNAP_PATH = sys.argv[2]
+          ACK_FILE = "/tmp/cf_router/p2p_ack"
+          BASE = f"/_p2p_handoff_{TOKEN}"
 
-                  class Handler(http.server.BaseHTTPRequestHandler):
-                      def _auth(self):
-                          return self.headers.get("X-Handoff-Token", "") == TOKEN
-                      def log_message(self, fmt, *args):
-                          pass
-                      def do_GET(self):
-                          if not self._auth():
-                              self.send_response(403); self.end_headers(); return
-                          if self.path == f"{BASE}/health":
-                              self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
-                          if self.path == f"{BASE}/snapshot.tar.zst" and os.path.exists(SNAP_PATH):
-                              sz = os.path.getsize(SNAP_PATH)
-                              self.send_response(200)
-                              self.send_header("Content-Type", "application/zstd")
-                              self.send_header("Content-Length", str(sz))
-                              self.end_headers()
-                              with open(SNAP_PATH, "rb") as f:
-                                  while True:
-                                      buf = f.read(4 * 1024 * 1024)
-                                      if not buf:
-                                          break
-                                      self.wfile.write(buf)
-                              return
-                          self.send_response(404); self.end_headers()
-                      def do_POST(self):
-                          if not self._auth():
-                              self.send_response(403); self.end_headers(); return
-                          if self.path == f"{BASE}/ack":
-                              with open(ACK_FILE, "w") as af:
-                                  af.write("ok")
-                              self.send_response(200); self.end_headers(); self.wfile.write(b"acked"); return
-                          self.send_response(404); self.end_headers()
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def _auth(self):
+                  return self.headers.get("X-Handoff-Token", "") == TOKEN
+              def log_message(self, fmt, *args):
+                  pass
+              def do_GET(self):
+                  if not self._auth():
+                      self.send_response(403); self.end_headers(); return
+                  if self.path == f"{BASE}/health":
+                      self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
+                  if self.path == f"{BASE}/snapshot.tar.zst" and os.path.exists(SNAP_PATH):
+                      sz = os.path.getsize(SNAP_PATH)
+                      self.send_response(200)
+                      self.send_header("Content-Type", "application/zstd")
+                      self.send_header("Content-Length", str(sz))
+                      self.end_headers()
+                      with open(SNAP_PATH, "rb") as f:
+                          while True:
+                              buf = f.read(4 * 1024 * 1024)
+                              if not buf:
+                                  break
+                              self.wfile.write(buf)
+                      return
+                  self.send_response(404); self.end_headers()
+              def do_POST(self):
+                  if not self._auth():
+                      self.send_response(403); self.end_headers(); return
+                  if self.path == f"{BASE}/ack":
+                      with open(ACK_FILE, "w") as af:
+                          af.write("ok")
+                      self.send_response(200); self.end_headers(); self.wfile.write(b"acked"); return
+                  self.send_response(404); self.end_headers()
 
-                  http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+          http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
           P2PEOF
                   python3 /tmp/cf_router/p2p_server.py "$P2P_TOK" "$P2P_SNAP" >/dev/null 2>&1 &
                   echo $! > /tmp/cf_router/p2p_server.pid
                   touch /tmp/cf_router/p2p_active
                   python3 - "$P2P_TOK" << 'NGXEOF'
-                  import sys
-                  tok = sys.argv[1]
-                  path = "/tmp/cf_router/nginx.conf"
-                  txt = open(path, "r", encoding="utf-8").read()
-                  lines = [
-                      "",
-                      f"              location = /_p2p_handoff_{tok}/health {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; }}",
-                      f"              location = /_p2p_handoff_{tok}/snapshot.tar.zst {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; proxy_buffering off; proxy_read_timeout 900s; }}",
-                      f"              location = /_p2p_handoff_{tok}/ack {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; }}",
-                      "",
-                  ]
-                  marker = "location / {"
-                  if marker in txt:
-                      txt = txt.replace(marker, "\n".join(lines) + "              " + marker, 1)
-                      open(path, "w", encoding="utf-8").write(txt)
+          import sys
+          tok = sys.argv[1]
+          path = "/tmp/cf_router/nginx.conf"
+          txt = open(path, "r", encoding="utf-8").read()
+          lines = [
+              "",
+              f"              location = /_p2p_handoff_{tok}/health {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; }}",
+              f"              location = /_p2p_handoff_{tok}/snapshot.tar.zst {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; proxy_buffering off; proxy_read_timeout 900s; }}",
+              f"              location = /_p2p_handoff_{tok}/ack {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; }}",
+              "",
+          ]
+          marker = "location / {"
+          if marker in txt:
+              txt = txt.replace(marker, "\n".join(lines) + "              " + marker, 1)
+              open(path, "w", encoding="utf-8").write(txt)
           NGXEOF
                   if sudo docker exec cf-auto-proxy nginx -t >/dev/null 2>&1; then
                     sudo docker exec cf-auto-proxy nginx -s reload >/dev/null 2>&1 || true
