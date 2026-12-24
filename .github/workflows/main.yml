@@ -1,4 +1,4 @@
-name: DOKPLOY
+name: Self-Hosted Dokploy (Full-Engine Snapshot + Cloudflare Auto-Router + Realtime Sync)
 
 on:
   workflow_dispatch:
@@ -1106,20 +1106,23 @@ jobs:
             fi
 
             if sudo test -d /etc/dokploy/compose; then
+              COMP_PIDS=()
               for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
                 cdir=$(dirname "$cfile")
                 proj_name=$(basename "$(dirname "$cdir")")
+                echo "[RESTORE] Starting compose stack '${proj_name}'..."
                 (
                   clog="/tmp/compose_restore_${proj_name}.log"
-                  if ! sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$proj_name" >"$clog" 2>&1; then
-                    echo "[WARN] Compose stack '${proj_name}' failed to start on restore! Check .env / compose config:"
+                  if ! timeout 120 sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$proj_name" >"$clog" 2>&1; then
+                    echo "[WARN] Compose stack '${proj_name}' failed or timed out on restore! Check .env / compose config:"
                     tail -n 12 "$clog" 2>/dev/null || true
                   else
                     echo "[OK] Compose stack '${proj_name}' started."
                   fi
                 ) &
+                COMP_PIDS+=($!)
               done
-              wait
+              [ "${#COMP_PIDS[@]}" -gt 0 ] && wait "${COMP_PIDS[@]}"
             fi
 
             # Restore remaining app DB live dumps (skipping dokploy-postgres already handled above)
