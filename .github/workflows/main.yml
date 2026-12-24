@@ -1822,7 +1822,7 @@ jobs:
                           self.send_response(404); self.end_headers()
 
                   http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
-                  P2PEOF
+          P2PEOF
                   python3 /tmp/cf_router/p2p_server.py "$P2P_TOK" "$P2P_SNAP" >/dev/null 2>&1 &
                   echo $! > /tmp/cf_router/p2p_server.pid
                   touch /tmp/cf_router/p2p_active
@@ -1842,7 +1842,7 @@ jobs:
                   if marker in txt:
                       txt = txt.replace(marker, "\n".join(lines) + "              " + marker, 1)
                       open(path, "w", encoding="utf-8").write(txt)
-                  NGXEOF
+          NGXEOF
                   if sudo docker exec cf-auto-proxy nginx -t >/dev/null 2>&1; then
                     sudo docker exec cf-auto-proxy nginx -s reload >/dev/null 2>&1 || true
                     P2P_READY=1
