@@ -1373,7 +1373,7 @@ jobs:
               sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db psql -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" -c "CHECKPOINT;" >/dev/null 2>&1 || true
               sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db pg_dump -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" --clean --if-exists --no-owner --no-acl 2>/dev/null | sudo tee /data/coolify/_live_dumps/coolify-db.sql >/dev/null || true
               UCNT=$(sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db psql -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" -tAc "SELECT count(*) FROM users;" 2>/dev/null | tr -d " \r\n" || echo "?")
-              echo "[SYNC-BACKUP] Dumped coolify-db ($(sudo wc -c < /data/coolify/_live_dumps/coolify-db.sql 2>/dev/null || echo 0) bytes, users=${UCNT})"
+              echo "[SYNC-BACKUP] Dumped coolify-db ($(sudo stat -c%s /data/coolify/_live_dumps/coolify-db.sql 2>/dev/null || echo 0) bytes, users=${UCNT})"
             fi
 
             for cid in $(sudo docker ps -q 2>/dev/null); do
@@ -1388,10 +1388,10 @@ jobs:
               (
                 if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1' 2>/dev/null; then
                   root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
-                  [ -n "$root_pw" ] && sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" 2>/dev/null | sudo tee "/data/coolify/_live_dumps/${cname}.sql" >/dev/null || true
+                  [ -n "$root_pw" ] && timeout 45 sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" 2>/dev/null | sudo tee "/data/coolify/_live_dumps/${cname}.sql" >/dev/null || true
                 elif sudo docker exec "$cid" sh -c 'command -v pg_dumpall >/dev/null 2>&1' 2>/dev/null; then
                   pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
-                  sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/data/coolify/_live_dumps/${cname}.sql" >/dev/null || true
+                  timeout 45 sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/data/coolify/_live_dumps/${cname}.sql" >/dev/null || true
                 elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1' 2>/dev/null; then
                   sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
                 fi
@@ -1855,9 +1855,9 @@ jobs:
                   BASE_OK=0
                   if sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db sh -c "command -v pg_basebackup >/dev/null 2>&1" 2>/dev/null; then
                     echo "[P2P-HANDOFF] Trying zero-downtime hot clone (pg_basebackup) on coolify-db..."
-                    if sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db pg_basebackup -U "${CDB_USER:-coolify}" -D - -F t -X fetch -c fast >/tmp/_coolify_base.tar 2>/dev/null && [ -s /tmp/_coolify_base.tar ]; then
+                    if timeout 90 sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db pg_basebackup -U "${CDB_USER:-coolify}" -D - -F t -X fetch -c fast >/tmp/_coolify_base.tar 2>/dev/null && [ -s /tmp/_coolify_base.tar ]; then
                       sudo mv /tmp/_coolify_base.tar /data/coolify/_live_dumps/coolify-db.base.tar
-                      echo "[P2P-HANDOFF] Hot clone OK! coolify-db.base.tar ($(sudo wc -c < /data/coolify/_live_dumps/coolify-db.base.tar) bytes, users=${LIVE_UCNT})"
+                      echo "[P2P-HANDOFF] Hot clone OK! coolify-db.base.tar ($(sudo stat -c%s /data/coolify/_live_dumps/coolify-db.base.tar) bytes, users=${LIVE_UCNT})"
                       BASE_OK=1
                     else
                       rm -f /tmp/_coolify_base.tar
@@ -1880,7 +1880,7 @@ jobs:
                     sleep 2
                   done
                   if [ "$DUMP_OK" = "1" ]; then
-                    echo "[P2P-HANDOFF] coolify-db verified dump OK ($(sudo wc -c < /data/coolify/_live_dumps/coolify-db.sql) bytes, users=${LIVE_UCNT})"
+                    echo "[P2P-HANDOFF] coolify-db verified dump OK ($(sudo stat -c%s /data/coolify/_live_dumps/coolify-db.sql) bytes, users=${LIVE_UCNT})"
                   elif [ "$BASE_OK" = "0" ]; then
                     echo "[P2P-HANDOFF][WARN] coolify-db dump could not be verified (users=${LIVE_UCNT})"
                   fi
@@ -1891,13 +1891,13 @@ jobs:
                   (
                     if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1' 2>/dev/null; then
                       root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
-                      [ -n "$root_pw" ] && sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" 2>/dev/null | sudo tee "/data/coolify/_live_dumps/${cname}.sql" >/dev/null || true
+                      [ -n "$root_pw" ] && timeout 45 sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" 2>/dev/null | sudo tee "/data/coolify/_live_dumps/${cname}.sql" >/dev/null || true
                     elif sudo docker exec "$cid" sh -c 'command -v pg_dumpall >/dev/null 2>&1' 2>/dev/null; then
                       pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
                       sudo docker exec "$cid" psql -U "${pg_user:-postgres}" -c "CHECKPOINT;" >/dev/null 2>&1 || true
-                      sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/data/coolify/_live_dumps/${cname}.sql" >/dev/null || true
+                      timeout 45 sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/data/coolify/_live_dumps/${cname}.sql" >/dev/null || true
                     elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1' 2>/dev/null; then
-                      sudo docker exec "$cid" redis-cli SAVE >/dev/null 2>&1 || true
+                      timeout 15 sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
                     fi
                   ) &
                 done
