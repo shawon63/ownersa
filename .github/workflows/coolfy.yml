@@ -979,9 +979,29 @@ jobs:
           EOF
 
           if [ "$ENABLE_SYNC" = "true" ]; then
+            WAIT_START=$(date +%s)
+            LAST_LOG_EPOCH=0
+            echo "[WAIT] Waiting for pre-fetch / P2P handoff status..."
             while [ ! -f /tmp/restore_parts/_fmt ] && [ ! -f /tmp/restore_parts/dl_rc ]; do
-              sleep 0.2
+              NOW_W=$(date +%s)
+              EL_W=$((NOW_W - WAIT_START))
+              if [ $((NOW_W - LAST_LOG_EPOCH)) -ge 10 ]; then
+                LAST_LOG_EPOCH="$NOW_W"
+                LAST_LINE=$(tail -n 1 /tmp/restore_parts/dl.log 2>/dev/null || echo "starting...")
+                echo "[WAIT ${EL_W}s] ${LAST_LINE}"
+              fi
+              if [ "$EL_W" -ge 300 ]; then
+                echo "[WAIT][TIMEOUT] Pre-fetch did not finish in 300s — dumping dl.log and continuing:"
+                cat /tmp/restore_parts/dl.log 2>/dev/null || true
+                echo "1" > /tmp/restore_parts/dl_rc
+                break
+              fi
+              sleep 1
             done
+            if [ -f /tmp/restore_parts/dl.log ]; then
+              echo "--- pre-fetch log (last 10 lines) ---"
+              tail -n 10 /tmp/restore_parts/dl.log 2>/dev/null || true
+            fi
           fi
           RESTORE_READY="false"
           if [ "$ENABLE_SYNC" = "true" ] && [ -f /tmp/restore_parts/_fmt ]; then
