@@ -1,5 +1,4 @@
-name: Self-Hosted Dokploy (Full-Engine Snapshot + Cloudflare Auto-Router + Realtime Sync)
-
+name: Dokploy
 on:
   workflow_dispatch:
     inputs:
@@ -1023,12 +1022,44 @@ jobs:
               RESTORE_OK="true"
               FMT_TYPE="$(cat /tmp/restore_parts/_fmt 2>/dev/null || true)"
               if [ "$FMT_TYPE" = "p2p" ]; then
-                echo "[P2P-HANDOFF] Extracting direct runner-to-runner snapshot..."
-                sudo tar -I "zstd -d -T0" -xpf /tmp/restore_parts/p2p_snapshot.tar.zst -C / || RESTORE_OK="false"
-                if [ "$RESTORE_OK" = "true" ] && [ -f /tmp/restore_parts/_p2p_url ] && [ -f /tmp/restore_parts/_p2p_tok ]; then
+                echo "[P2P-HANDOFF] Verifying direct runner-to-runner snapshot integrity..."
+                if sudo zstd -t /tmp/restore_parts/p2p_snapshot.tar.zst >/dev/null 2>&1; then
+                  if [ -s /tmp/restore_parts/p2p_snapshot.sha256 ]; then
+                    EXP_SHA=$(awk '{print $1}' /tmp/restore_parts/p2p_snapshot.sha256)
+                    GOT_SHA=$(sha256sum /tmp/restore_parts/p2p_snapshot.tar.zst | awk '{print $1}')
+                    if [ "$EXP_SHA" != "$GOT_SHA" ]; then
+                      echo "[P2P-HANDOFF][ERROR] SHA256 mismatch (exp=${EXP_SHA:0:12}, got=${GOT_SHA:0:12}) — falling back to GitHub Releases!"
+                      RESTORE_OK="false"
+                    fi
+                  fi
+                else
+                  echo "[P2P-HANDOFF][ERROR] zstd integrity check failed — falling back to GitHub Releases!"
+                  RESTORE_OK="false"
+                fi
+                if [ "$RESTORE_OK" = "true" ]; then
+                  echo "[P2P-HANDOFF] Extracting verified direct runner-to-runner snapshot..."
+                  sudo tar --numeric-owner -I "zstd -d -T0" -xpf /tmp/restore_parts/p2p_snapshot.tar.zst -C / || RESTORE_OK="false"
+                fi
+                if [ "$RESTORE_OK" != "true" ]; then
+                  echo "[P2P-HANDOFF] Trying GitHub Releases fallback backup..."
+                  rm -rf /tmp/restore_fallback && mkdir -p /tmp/restore_fallback
+                  if python3 /tmp/gh_release_sync.py download /tmp/restore_fallback "$RESTORE_VER"; then
+                    sudo rm -rf /var/lib/docker/volumes /etc/dokploy
+                    sudo mkdir -p /var/lib/docker/volumes /etc/dokploy
+                    FB_FMT="$(cat /tmp/restore_fallback/_fmt 2>/dev/null || true)"
+                    RESTORE_OK="true"
+                    if [ "$FB_FMT" = "v4" ]; then
+                      python3 /tmp/gh_release_sync.py restore_v4 /tmp/restore_fallback || RESTORE_OK="false"
+                    else
+                      python3 /tmp/gh_release_sync.py feed_stream /tmp/restore_fallback | sudo tar --numeric-owner -I "zstd -d -T0" -xpf - -C / || RESTORE_OK="false"
+                    fi
+                    echo "[P2P-HANDOFF] Fallback restore from GitHub Releases: RESTORE_OK=${RESTORE_OK}"
+                  fi
+                  rm -rf /tmp/restore_fallback
+                elif [ -f /tmp/restore_parts/_p2p_url ] && [ -f /tmp/restore_parts/_p2p_tok ]; then
                   cp /tmp/restore_parts/_p2p_url /tmp/cf_router/_pending_ack_url
                   cp /tmp/restore_parts/_p2p_tok /tmp/cf_router/_pending_ack_tok
-                  echo "[P2P-HANDOFF] Snapshot extracted OK — holding ACK until Dokploy panel (port 3000) is live (zero 502)!"
+                  echo "[P2P-HANDOFF] Snapshot verified & extracted OK — holding ACK until new tunnel is live!"
                 fi
               elif [ "$FMT_TYPE" = "v4" ]; then
                 python3 /tmp/gh_release_sync.py restore_v4 /tmp/restore_parts || RESTORE_OK="false"
@@ -1129,9 +1160,56 @@ jobs:
               ' >/dev/null 2>&1 &
             fi
 
-            # Restore remaining app DB live dumps (skipping dokploy-postgres already handled above)
+            # Restore locally built Docker images (if saved)
+            if sudo test -s /etc/dokploy/_local_images.tar.zst; then
+              echo "[RESTORE] Loading saved local Docker image(s)..."
+              sudo zstd -dc /etc/dokploy/_local_images.tar.zst | sudo docker load >/dev/null 2>&1 || echo "[WARN] docker load failed for _local_images.tar.zst"
+            fi
+            # Restore custom Docker networks (bridge/overlay)
+            if sudo test -s /etc/dokploy/_docker_networks.json; then
+              sudo python3 - << 'NETEOF' || true
+            import json, subprocess
+            try:
+                nets = json.load(open('/etc/dokploy/_docker_networks.json', encoding='utf-8'))
+                existing = set(subprocess.run(['sudo', 'docker', 'network', 'ls', '--format', '{{.Name}}'], capture_output=True, text=True).stdout.splitlines())
+                for n in nets:
+                    name = n.get('Name', '')
+                    if not name or name in existing or name in ('bridge', 'host', 'none', 'ingress', 'docker_gwbridge'):
+                        continue
+                    drv = n.get('Driver', 'bridge')
+                    cmd = ['sudo', 'docker', 'network', 'create', '--driver', drv]
+                    if n.get('Attachable'): cmd.append('--attachable')
+                    if n.get('Internal'): cmd.append('--internal')
+                    cmd.append(name)
+                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+            NETEOF
+            fi
+            # Restore crontab if backed up
+            if sudo test -s /etc/dokploy/_crontab_backup.txt; then
+              sudo crontab /etc/dokploy/_crontab_backup.txt >/dev/null 2>&1 || true
+              echo "[RESTORE] Restored root crontab."
+            fi
+
+            # Restore remaining app DB live dumps in background (waits up to 120s for compose DB containers to boot!)
             if sudo test -d /etc/dokploy/_live_dumps && [ -n "$(sudo ls -A /etc/dokploy/_live_dumps 2>/dev/null)" ]; then
-              echo "[RESTORE] Importing app DB live dumps..."
+              echo "[RESTORE] Importing app DB live dumps (waiting for DB containers in background)..."
+              nohup bash -c '
+                sleep 10
+                for _w in $(seq 1 12); do
+                  _need=0
+                  for _df in $(sudo find /etc/dokploy/_live_dumps -maxdepth 1 \( -name "*.sql" -o -name "*.mongo.archive" \) -size +0c 2>/dev/null); do
+                    _bn=$(basename "$_df" | sed -E "s/\.(sql|mongo\.archive)$//")
+                    case "$_bn" in dokploy-postgres*) continue ;; esac
+                    _cid=$(sudo docker ps -q --filter "name=${_bn}" | head -n1 || true)
+                    [ -z "$_cid" ] && _need=1
+                  done
+                  [ "$_need" = "0" ] && break
+                  sleep 5
+                done
+              ' >/dev/null 2>&1 &
+              echo "[RESTORE] Running app DB live dumps check..."
               for dump in $(sudo find /etc/dokploy/_live_dumps -maxdepth 1 -name '*.sql' -size +0c 2>/dev/null); do
                 cname=$(basename "$dump" .sql)
                 case "$cname" in dokploy-postgres*) continue ;; esac
@@ -1495,11 +1573,38 @@ jobs:
                 sudo docker exec "$_rcid" sh -c 'redis-cli BGSAVE >/dev/null 2>&1 || true' || true
               fi
             done
-            # Capture container env/mount/secret inventory (chmod 600, never logged)
+            # Capture container env/mount/secret inventory, Swarm services, networks, configs/secrets & crontab (chmod 600)
             _cids=$(sudo docker ps -aq 2>/dev/null || true)
             if [ -n "$_cids" ]; then
               sudo docker inspect $_cids 2>/dev/null | sudo tee /etc/dokploy/_docker_containers_meta.json >/dev/null || true
               sudo chmod 600 /etc/dokploy/_docker_containers_meta.json 2>/dev/null || true
+            fi
+            _svcs=$(sudo docker service ls -q 2>/dev/null || true)
+            if [ -n "$_svcs" ]; then
+              sudo docker service inspect $_svcs 2>/dev/null | sudo tee /etc/dokploy/_swarm_services.json >/dev/null || true
+              sudo chmod 600 /etc/dokploy/_swarm_services.json 2>/dev/null || true
+            fi
+            _nets=$(sudo docker network ls -q 2>/dev/null || true)
+            if [ -n "$_nets" ]; then
+              sudo docker network inspect $_nets 2>/dev/null | sudo tee /etc/dokploy/_docker_networks.json >/dev/null || true
+            fi
+            {
+              echo "=== DOCKER CONFIGS ==="; sudo docker config ls 2>/dev/null || true
+              echo "=== DOCKER SECRETS ==="; sudo docker secret ls 2>/dev/null || true
+            } | sudo tee /etc/dokploy/_swarm_configs_secrets.txt >/dev/null || true
+            sudo crontab -l 2>/dev/null | sudo tee /etc/dokploy/_crontab_backup.txt >/dev/null || true
+            # Save locally built custom Docker images (skip upstream base images, cap at 1.2GB)
+            if [ "$why" = "shutdown" ] || [ ! -s /etc/dokploy/_local_images.tar.zst ]; then
+              _local_imgs=$(sudo docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -v '<none>' | grep -vE '^(dokploy/|postgres:|mariadb:|mysql:|mongo:|redis:|nginx:|traefik:|coturn/|ubuntu:|alpine:|node:|python:|ghcr\.io/)' | head -n 20 | tr '\n' ' ' || true)
+              if [ -n "$_local_imgs" ]; then
+                sudo docker save $_local_imgs 2>/dev/null | zstd -T0 -3 > /tmp/_local_images.tar.zst 2>/dev/null || true
+                if [ -s /tmp/_local_images.tar.zst ] && [ "$(stat -c%s /tmp/_local_images.tar.zst)" -lt 1288490188 ]; then
+                  sudo mv /tmp/_local_images.tar.zst /etc/dokploy/_local_images.tar.zst
+                  echo "[SYNC-BACKUP] Saved local custom image(s): $_local_imgs"
+                else
+                  rm -f /tmp/_local_images.tar.zst
+                fi
+              fi
             fi
 
             local core_hash
@@ -1516,6 +1621,7 @@ jobs:
               CORE_PATHS="/etc/dokploy"
               sudo test -f /var/lib/docker/volumes/metadata.db && CORE_PATHS="$CORE_PATHS /var/lib/docker/volumes/metadata.db"
               sudo test -f /root/.ssh/authorized_keys && CORE_PATHS="$CORE_PATHS /root/.ssh/authorized_keys"
+              sudo test -f /root/.docker/config.json && CORE_PATHS="$CORE_PATHS /root/.docker/config.json"
               for _hk in /etc/ssh/ssh_host_*; do sudo test -f "$_hk" && CORE_PATHS="$CORE_PATHS $_hk"; done
               sudo tar --numeric-owner -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
                 --exclude='*.sock' \
@@ -2087,6 +2193,14 @@ jobs:
                       pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
                       sudo docker exec "$cid" psql -U "${pg_user:-postgres}" -c "CHECKPOINT;" >/dev/null 2>&1 || true
                       timeout 45 sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.sql" >/dev/null || true
+                    elif sudo docker exec "$cid" sh -c 'command -v mongodump >/dev/null 2>&1' 2>/dev/null; then
+                      m_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^MONGO_INITDB_ROOT_USERNAME=' | head -n1 | cut -d= -f2- || true)
+                      m_pass=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^MONGO_INITDB_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
+                      if [ -n "$m_user" ] && [ -n "$m_pass" ]; then
+                        timeout 60 sudo docker exec "$cid" mongodump -u "$m_user" -p "$m_pass" --authenticationDatabase admin --archive 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.mongo.archive" >/dev/null || true
+                      else
+                        timeout 60 sudo docker exec "$cid" mongodump --archive 2>/dev/null | sudo tee "/etc/dokploy/_live_dumps/${cname}.mongo.archive" >/dev/null || true
+                      fi
                     elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1' 2>/dev/null; then
                       timeout 15 sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
                     fi
@@ -2120,6 +2234,7 @@ jobs:
                 fi
                 CORE_P2P="/etc/dokploy"
                 sudo test -f /root/.ssh/authorized_keys && CORE_P2P="$CORE_P2P /root/.ssh/authorized_keys"
+                sudo test -f /root/.docker/config.json && CORE_P2P="$CORE_P2P /root/.docker/config.json"
                 for hk in /etc/ssh/ssh_host_*; do sudo test -f "$hk" && CORE_P2P="$CORE_P2P $hk"; done
                 echo "[P2P-HANDOFF] Creating local snapshot for direct transfer..."
                 if sudo tar --numeric-owner -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
