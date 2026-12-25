@@ -1,4 +1,4 @@
-name: dokploy
+name: Dokploy
 
 on:
   workflow_dispatch:
@@ -236,6 +236,8 @@ jobs:
                       return r
 
                   r.stdout = body
+                  err_detail = f"HTTP {code}: {body.strip()[:400]}" if body.strip() else f"HTTP {code}"
+                  r.stderr = f"{r.stderr.strip()} | {err_detail}" if (r.stderr or "").strip() else err_detail
                   r.returncode = 1
                   last = r
                   if code in ("403", "429") or (code.isdigit() and int(code) >= 500):
@@ -315,7 +317,7 @@ jobs:
                   save_id_cache()
                   return rel
               cr = api_req("POST", f"https://api.github.com/repos/{target_repo}/releases", token, data={"tag_name": t, "name": f"{REL_TITLE} ({t})", "body": REL_BODY})
-              if cr.returncode != 0 and "422" in (cr.stderr or ""):
+              if cr.returncode != 0 and any(k in (cr.stderr or "") for k in ("422", "404", "already_exists")):
                   ensure_not_empty(target_repo, token)
                   r2 = api_req("GET", f"https://api.github.com/repos/{target_repo}/releases/tags/{t}", token, use_etag=True)
                   if r2.returncode == 0:
@@ -1105,9 +1107,15 @@ jobs:
                 nohup bash -c '
                   cdir="$1"; proj="$2"
                   clog="/tmp/compose_restore_${proj}.log"
-                  timeout 180 sudo bash -c '''cd "$1" && docker compose -p "$2" up -d''' _ "$cdir" "$proj" >"$clog" 2>&1 || true
+                  timeout 180 sudo bash -c '''cd "$1" && docker compose -p "$2" up -d --remove-orphans''' _ "$cdir" "$proj" >"$clog" 2>&1 || true
                 ' _ "$cdir" "$proj_name" >/dev/null 2>&1 &
               done
+              # Refresh Traefik after compose stacks attach so stale labels never cause 404 after restore
+              nohup bash -c '
+                sleep 18
+                sudo docker restart dokploy-traefik >/dev/null 2>&1 || true
+                rm -f /tmp/cf_router/last_hash
+              ' >/dev/null 2>&1 &
             fi
 
             # Restore remaining app DB live dumps (skipping dokploy-postgres already handled above)
@@ -1843,22 +1851,34 @@ jobs:
               if [ "$ELAPSED" -ge 90 ] && [ -s /tmp/cf_router/app_map.txt ]; then
                 while IFS=$'\t' read -r orig pub; do
                   [ -z "$orig" ] && continue
-                  hcode=$(curl -sS --connect-timeout 2 --max-time 4 -o /dev/null -w '%{http_code}' -H "Host: ${orig}" http://127.0.0.1:80 2>/dev/null || echo "000")
+                  probe_body=$(curl -sS --connect-timeout 2 --max-time 4 -w '\n%{http_code}' -H "Host: ${orig}" http://127.0.0.1:80 2>/dev/null || printf '\n000')
+                  hcode=$(echo "$probe_body" | tail -n1 | tr -d ' \r\n')
+                  is_traefik_404=0
+                  if [ "$hcode" = "404" ] && echo "$probe_body" | grep -q "404 page not found"; then
+                    is_traefik_404=1
+                  fi
                   fcount_file="/tmp/cf_router/app_fail_${pub}"
-                  if [ "$hcode" = "000" ] || [ "$hcode" = "502" ] || [ "$hcode" = "503" ] || [ "$hcode" = "504" ]; then
+                  if [ "$hcode" = "000" ] || [ "$hcode" = "502" ] || [ "$hcode" = "503" ] || [ "$hcode" = "504" ] || [ "$is_traefik_404" = "1" ]; then
                     fc=$(($(cat "$fcount_file" 2>/dev/null || echo 0) + 1))
                     echo "$fc" > "$fcount_file"
                     if [ "$fc" -ge 2 ]; then
                       echo "0" > "$fcount_file"
-                      echo "[SELF-HEAL] App https://${pub} returned HTTP ${hcode} — bringing compose stacks up..."
+                      echo "[SELF-HEAL] App https://${pub} returned HTTP ${hcode} (traefik_404=${is_traefik_404}) — refreshing Traefik & compose stack..."
+                      sudo docker restart dokploy-traefik >/dev/null 2>&1 || true
+                      sleep 3
                       if sudo test -d /etc/dokploy/compose; then
                         for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
                           cdir=$(dirname "$cfile")
                           pname=$(basename "$(dirname "$cdir")")
-                          sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$pname" >/dev/null 2>&1 || true
+                          if [ "$is_traefik_404" = "1" ] && grep -q "$orig" "$cfile" 2>/dev/null; then
+                            sudo bash -c 'cd "$1" && docker compose -p "$2" up -d --force-recreate' _ "$cdir" "$pname" >/dev/null 2>&1 || true
+                          else
+                            sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$pname" >/dev/null 2>&1 || true
+                          fi
                         done
                       fi
-                      /tmp/notify.sh "[SELF-HEAL] App https://${pub} was down (${hcode}) — auto-restarted" &
+                      rm -f /tmp/cf_router/last_hash
+                      /tmp/notify.sh "[SELF-HEAL] App https://${pub} was down (${hcode}) — refreshed Traefik & restarted" &
                     fi
                   else
                     rm -f "$fcount_file"
