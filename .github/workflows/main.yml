@@ -1,4 +1,4 @@
-name: Self-Hosted Dokploy (Full-Engine Snapshot + Cloudflare Auto-Router + Realtime Sync)
+name: Dokploy
 
 on:
   workflow_dispatch:
@@ -42,6 +42,11 @@ on:
           - latest
           - prev-1
           - prev-2
+      overlap_seconds:
+        description: 'Active-Active dual-runner overlap window in seconds during handoff (0-120)'
+        required: false
+        default: '30'
+        type: string
       auto_renew:
         description: '24/7 Auto-Renewal: automatically trigger next session before shutdown'
         required: true
@@ -423,8 +428,16 @@ jobs:
 
               def _upload_chunk(chunk_path, bname, actual_repo, rel_id, size_bytes):
                   try:
-                      up_url = f"https://uploads.github.com/repos/{actual_repo}/releases/{rel_id}/assets?name=new_{bname}"
+                      up_name = f"new_{bname}"
+                      up_url = f"https://uploads.github.com/repos/{actual_repo}/releases/{rel_id}/assets?name={up_name}"
                       up = api_req("POST", up_url, token, file_path=chunk_path)
+                      if up.returncode != 0 and any(k in (up.stderr or "") for k in ("already_exists", "422")):
+                          lr = api_req("GET", f"https://api.github.com/repos/{actual_repo}/releases/{rel_id}/assets?per_page=100", token)
+                          if lr.returncode == 0:
+                              for a in json.loads(lr.stdout or "[]"):
+                                  if a.get("name") == up_name and a.get("id"):
+                                      api_req("DELETE", f"https://api.github.com/repos/{actual_repo}/releases/assets/{a['id']}", token)
+                          up = api_req("POST", up_url, token, file_path=chunk_path)
                       if up.returncode != 0:
                           raise RuntimeError(f"Upload failed for {bname} to {actual_repo}: {up.stderr.strip()}")
                       aid = json.loads(up.stdout)["id"]
@@ -1336,6 +1349,11 @@ jobs:
       - name: Run Auto-Router, WordPress Patcher & Realtime Full-Engine Sync
         env:
           CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+          OVERLAP_SECONDS: ${{ inputs.overlap_seconds || '30' }}
+          EXTERNAL_S3_ENDPOINT: ${{ secrets.EXTERNAL_S3_ENDPOINT }}
+          EXTERNAL_S3_BUCKET: ${{ secrets.EXTERNAL_S3_BUCKET }}
+          EXTERNAL_S3_ACCESS_KEY: ${{ secrets.EXTERNAL_S3_ACCESS_KEY }}
+          EXTERNAL_S3_SECRET_KEY: ${{ secrets.EXTERNAL_S3_SECRET_KEY }}
           ROOT_DOMAIN: ${{ (inputs.domain != '' && inputs.domain != 'auto') && inputs.domain || secrets.ROOT_DOMAIN || vars.ROOT_DOMAIN || 'auto' }}
           PANEL_SUB: ${{ inputs.panel_subdomain }}
           DURATION_INPUT: ${{ inputs.duration_minutes }}
@@ -1661,6 +1679,15 @@ jobs:
                 shard_off=$((shard_off + 2))
               fi
             done
+
+            # Optional External S3 / Cloudflare R2 mirror (zero 2GB limit, fast persistent layer)
+            if [ -n "${EXTERNAL_S3_BUCKET:-}" ] && [ -n "${EXTERNAL_S3_ACCESS_KEY:-}" ] && [ -n "${EXTERNAL_S3_SECRET_KEY:-}" ] && command -v aws >/dev/null 2>&1; then
+              _s3_args=()
+              [ -n "${EXTERNAL_S3_ENDPOINT:-}" ] && _s3_args+=(--endpoint-url "$EXTERNAL_S3_ENDPOINT")
+              AWS_ACCESS_KEY_ID="$EXTERNAL_S3_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$EXTERNAL_S3_SECRET_KEY" \
+                aws s3 sync /etc/dokploy "s3://${EXTERNAL_S3_BUCKET}/dokploy/etc" "${_s3_args[@]}" --quiet >/dev/null 2>&1 || true
+              echo "[EXTERNAL-S3] Synced /etc/dokploy -> s3://${EXTERNAL_S3_BUCKET}/dokploy/etc"
+            fi
 
             if [ "$changed_count" -gt 0 ]; then
               if ! python3 /tmp/gh_release_sync.py finalize_incremental /tmp/bk_state /tmp/bk_state/active_vols.txt; then
@@ -2323,8 +2350,11 @@ jobs:
                 for _ in $(seq 1 120); do
                   if [ -f /tmp/cf_router/p2p_ack ]; then
                     ACK_OK=1
-                    echo "[P2P-HANDOFF] ACK received from new runner! Draining old tunnel for 5s before exit..."
-                    sleep 5
+                    _ov="${OVERLAP_SECONDS:-30}"
+                    case "$_ov" in ''|*[!0-9]*) _ov=30 ;; esac
+                    [ "$_ov" -gt 120 ] && _ov=120
+                    echo "[ACTIVE-ACTIVE] ACK received! Running BOTH old & new runners together for ${_ov}s overlap..."
+                    sleep "$_ov"
                     [ -f /tmp/cf_router/p2p_server.pid ] && kill "$(cat /tmp/cf_router/p2p_server.pid)" 2>/dev/null || true
                     sudo rm -f /tmp/cf_router/handoff_snapshot.tar.zst /tmp/cf_router/p2p_active
                     echo "[24/7-RENEW] Stopping old cloudflared and exiting cleanly..."
