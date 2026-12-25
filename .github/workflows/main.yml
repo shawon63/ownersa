@@ -645,7 +645,7 @@ jobs:
                           time.sleep(0.1)
                   if dest_dir != "/":
                       subprocess.run(["sudo", "mkdir", "-p", dest_dir], check=True)
-                  proc = subprocess.Popen(["sudo", "tar", "-I", "zstd -d -T0", "-xpf", "-", "-C", dest_dir], stdin=subprocess.PIPE)
+                  proc = subprocess.Popen(["sudo", "tar", "--numeric-owner", "-I", "zstd -d -T0", "-xpf", "-", "-C", dest_dir], stdin=subprocess.PIPE)
                   for pt in parts:
                       ppath = os.path.join(target_dir, pt["name"])
                       with open(ppath, "rb") as f:
@@ -1042,6 +1042,11 @@ jobs:
                 [ -d /etc/dokploy.pre_restore_bak ] && sudo mv /etc/dokploy.pre_restore_bak /etc/dokploy || true
               else
                 sudo rm -rf /var/lib/docker/volumes.pre_restore_bak /etc/dokploy.pre_restore_bak
+                _r_dk=$(sudo find /etc/dokploy -type f 2>/dev/null | wc -l | tr -d ' ')
+                _r_vl=$(sudo find /var/lib/docker/volumes -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')
+                _r_md=$(sudo test -s /var/lib/docker/volumes/metadata.db && echo yes || echo no)
+                _r_sc=$(sudo test -s /etc/dokploy/_dokploy_auth_secret.env && echo yes || echo no)
+                echo "[RESTORE-AUDIT] Complete: /etc/dokploy files=${_r_dk}, volumes=${_r_vl}, metadata.db=${_r_md}, auth_secret=${_r_sc}"
               fi
               sudo rm -rf /tmp/restore_parts
               sudo systemctl start containerd docker
@@ -1226,16 +1231,26 @@ jobs:
               -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
               nginx:alpine >/dev/null
           fi
+          # Make-Before-Break handoff: start new cloudflared & wait for registration BEFORE sending ACK to old runner!
+          if [ ! -f /tmp/cf_router/cloudflared.pid ] || ! kill -0 "$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null)" 2>/dev/null; then
+            rm -f /tmp/cf_router/cloudflared.log
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+            echo $! > /tmp/cf_router/cloudflared.pid
+            for _ in $(seq 1 25); do
+              if grep -q "Registered tunnel connection" /tmp/cf_router/cloudflared.log 2>/dev/null; then
+                echo "[P2P-HANDOFF] New cloudflared registered with Cloudflare Edge!"
+                break
+              fi
+              sleep 1
+            done
+          fi
           if [ -f /tmp/cf_router/_pending_ack_url ] && [ -f /tmp/cf_router/_pending_ack_tok ]; then
             ACK_URL="$(cat /tmp/cf_router/_pending_ack_url)"
             ACK_TOK="$(cat /tmp/cf_router/_pending_ack_tok)"
+            sleep 3
             curl -fsS --max-time 10 -X POST -H "X-Handoff-Token: ${ACK_TOK}" "${ACK_URL}/_p2p_handoff_${ACK_TOK}/ack" >/dev/null 2>&1 || true
             rm -f /tmp/cf_router/_pending_ack_url /tmp/cf_router/_pending_ack_tok
-            echo "[P2P-HANDOFF] Sent ACK AFTER Dokploy went live (before new cloudflared) — zero-502 handoff!"
-          fi
-          if [ ! -f /tmp/cf_router/cloudflared.pid ] || ! kill -0 "$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null)" 2>/dev/null; then
-            nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
-            echo $! > /tmp/cf_router/cloudflared.pid
+            echo "[P2P-HANDOFF] Sent ACK AFTER new cloudflared registered (Make-Before-Break — zero gap!)"
           fi
           sudo docker ps --format "table {{.Names}}\t{{.Status}}"
 
@@ -1474,17 +1489,37 @@ jobs:
 
             sync
             sudo rm -rf /tmp/bk_parts /tmp/bk_state && mkdir -p /tmp/bk_parts /tmp/bk_state /tmp/cf_router/vol_hashes
+            # Flush in-memory Redis snapshots before archiving volumes
+            for _rcid in $(sudo docker ps -q 2>/dev/null || true); do
+              if sudo docker exec "$_rcid" sh -c 'command -v redis-cli >/dev/null 2>&1'; then
+                sudo docker exec "$_rcid" sh -c 'redis-cli BGSAVE >/dev/null 2>&1 || true' || true
+              fi
+            done
+            # Capture container env/mount/secret inventory (chmod 600, never logged)
+            _cids=$(sudo docker ps -aq 2>/dev/null || true)
+            if [ -n "$_cids" ]; then
+              sudo docker inspect $_cids 2>/dev/null | sudo tee /etc/dokploy/_docker_containers_meta.json >/dev/null || true
+              sudo chmod 600 /etc/dokploy/_docker_containers_meta.json 2>/dev/null || true
+            fi
+
             local core_hash
-            core_hash=$(sudo find /etc/dokploy -not -name '*.log' -printf '%p:%s:%T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
+            core_hash=$({
+              sudo find /etc/dokploy -not -name '*.log' -not -name '_docker_containers_meta.json' -printf '%p:%s:%T@\n' 2>/dev/null
+              sudo stat -c '%n:%s:%Y' /var/lib/docker/volumes/metadata.db /root/.ssh/authorized_keys /etc/ssh/ssh_host_* 2>/dev/null || true
+            } | sort | sha256sum | awk '{print $1}')
             local prev_core_hash=""
             [ -f /tmp/cf_router/vol_hashes/_core ] && prev_core_hash=$(cat /tmp/cf_router/vol_hashes/_core 2>/dev/null || true)
 
             local changed_count=0
             local shard_off=0
             if [ "$core_hash" != "$prev_core_hash" ] || [ "$why" = "shutdown" ]; then
-              sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
-                --exclude='*.log' --exclude='*.log.*' --exclude='*/.cache/*' --exclude='*/tmp/*' \
-                -cpf - /etc/dokploy 2>/dev/null | python3 /tmp/gh_release_sync.py upload_target /tmp/bk_parts core "$core_hash" /tmp/bk_state/core.meta.json "$shard_off"
+              CORE_PATHS="/etc/dokploy"
+              sudo test -f /var/lib/docker/volumes/metadata.db && CORE_PATHS="$CORE_PATHS /var/lib/docker/volumes/metadata.db"
+              sudo test -f /root/.ssh/authorized_keys && CORE_PATHS="$CORE_PATHS /root/.ssh/authorized_keys"
+              for _hk in /etc/ssh/ssh_host_*; do sudo test -f "$_hk" && CORE_PATHS="$CORE_PATHS $_hk"; done
+              sudo tar --numeric-owner -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
+                --exclude='*.sock' \
+                -cpf - $CORE_PATHS 2>/dev/null | python3 /tmp/gh_release_sync.py upload_target /tmp/bk_parts core "$core_hash" /tmp/bk_state/core.meta.json "$shard_off"
               if [ "${PIPESTATUS[1]:-$?}" != "0" ]; then
                 /tmp/notify.sh "[ERROR] Core backup failed (${why}) on ${PANEL_URL:-server}" &
                 rm -rf /tmp/bk_parts /tmp/bk_state
@@ -1506,9 +1541,8 @@ jobs:
               local prev_vh=""
               [ -f "/tmp/cf_router/vol_hashes/vol_${vid}" ] && prev_vh=$(cat "/tmp/cf_router/vol_hashes/vol_${vid}" 2>/dev/null || true)
               if [ "$vhash" != "$prev_vh" ]; then
-                sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
-                  --exclude='*.log' --exclude='*.log.*' --exclude='*/wp-content/cache/*' \
-                  --exclude='*/.cache/*' --exclude='*/tmp/*' --exclude='*/node_modules/.cache/*' \
+                sudo tar --numeric-owner -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
+                  --exclude='*.sock' \
                   -C /var/lib/docker/volumes -cpf - "./$vname" 2>/dev/null | python3 /tmp/gh_release_sync.py upload_target /tmp/bk_parts "vol:${vname}" "$vhash" "/tmp/bk_state/vol_${vid}.meta.json" "$shard_off"
                 if [ "${PIPESTATUS[1]:-$?}" != "0" ]; then
                   /tmp/notify.sh "[ERROR] Volume backup failed (${vname}) on ${PANEL_URL:-server}" &
@@ -2088,9 +2122,8 @@ jobs:
                 sudo test -f /root/.ssh/authorized_keys && CORE_P2P="$CORE_P2P /root/.ssh/authorized_keys"
                 for hk in /etc/ssh/ssh_host_*; do sudo test -f "$hk" && CORE_P2P="$CORE_P2P $hk"; done
                 echo "[P2P-HANDOFF] Creating local snapshot for direct transfer..."
-                if sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
-                  --exclude='*.log' --exclude='*.log.*' --exclude='*/wp-content/cache/*' \
-                  --exclude='*/.cache/*' --exclude='*/tmp/*' --exclude='*/node_modules/.cache/*' \
+                if sudo tar --numeric-owner -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
+                  --exclude='*.sock' \
                   -cpf "$P2P_SNAP" $CORE_P2P /var/lib/docker/volumes 2>/dev/null && [ -s "$P2P_SNAP" ]; then
                   cat << 'P2PEOF' > /tmp/cf_router/p2p_server.py
           import http.server, os, sys
@@ -2174,7 +2207,8 @@ jobs:
                 for _ in $(seq 1 120); do
                   if [ -f /tmp/cf_router/p2p_ack ]; then
                     ACK_OK=1
-                    echo "[P2P-HANDOFF] ACK received from new runner! Transfer complete."
+                    echo "[P2P-HANDOFF] ACK received from new runner! Draining old tunnel for 5s before exit..."
+                    sleep 5
                     [ -f /tmp/cf_router/p2p_server.pid ] && kill "$(cat /tmp/cf_router/p2p_server.pid)" 2>/dev/null || true
                     sudo rm -f /tmp/cf_router/handoff_snapshot.tar.zst /tmp/cf_router/p2p_active
                     echo "[24/7-RENEW] Stopping old cloudflared and exiting cleanly..."
