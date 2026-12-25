@@ -63,6 +63,11 @@ jobs:
     name: Run Coolify + Cloudflare + Whole-State Sync
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    permissions:
+      actions: write
+      contents: read
+    env:
+      HO_PLATFORM: coolify
 
     steps:
       - name: Install Helpers & Pre-Fetch Snapshot (Parallel)
@@ -74,6 +79,8 @@ jobs:
           RESTORE_VER: ${{ inputs.restore_snapshot }}
           HANDOFF_URL: ${{ inputs.handoff_url }}
           HANDOFF_TOKEN: ${{ inputs.handoff_token }}
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+          ACTIONS_TOKEN: ${{ github.token }}
         run: |
           t0=$(date +%s)
 
@@ -855,6 +862,907 @@ jobs:
               sys.exit(0)
           PYEOF
 
+          mkdir -p /tmp/cf_router
+          date +%s > /tmp/cf_router/job_start
+          cat << 'HOPYEOF' > /tmp/handoff.py
+          """Two-phase zero-drop runner handoff (shared by the Dokploy and Coolify workflows).
+
+          OLD runner: prepare -> server            NEW runner: fetch-key -> restore-engine -> check -> final -> golive -> ack
+          The old runner keeps serving until the new one has every app up, holds the last writes, and is on the tunnel.
+          """
+          import hashlib, hmac, http.client, http.server, json, os, re, shutil, signal, socket, ssl, subprocess, sys, threading, time
+          import urllib.error, urllib.request
+
+          PLATFORM = os.environ.get("HO_PLATFORM", "dokploy")
+          CTL = "/tmp/cf_router"
+          VOLROOT = "/var/lib/docker/volumes"
+          CFG = {
+              "dokploy": {"root": "/etc/dokploy", "panel": 3000,
+                          "infra": {"cf-auto-proxy", "dokploy-traefik", "dokploy", "dokploy-postgres", "dokploy-redis"}},
+              "coolify": {"root": "/data/coolify", "panel": 8000,
+                          "infra": {"cf-auto-proxy", "coolify", "coolify-db", "coolify-redis", "coolify-realtime",
+                                    "coolify-proxy", "coolify-sentinel"}},
+          }[PLATFORM]
+          ROOT = CFG["root"]
+          STAGE = f"{ROOT}/_handoff"                    # travels inside the snapshot, removed after restore
+          SPECS = f"{ROOT}/_handoff_engine.json"        # also kept in the GitHub Releases backup
+          EXPECTED = f"{CTL}/expected.json"
+          PENDING = f"{CTL}/pending.json"
+          MARKER = f"{CTL}/handoff_marker"
+          DB_RE = re.compile(r"postgres|postgis|pgvector|timescale|mysql|mariadb|percona|mongo|redis|valkey|keydb|dragonfly|"
+                             r"clickhouse|influx|elasticsearch|opensearch|meilisearch|typesense|qdrant|couchdb|rabbitmq|neo4j|cassandra", re.I)
+          REQ_HOLD_MAX = 88      # Cloudflare cuts a silent request at ~100s
+          HOLD_MAX = 150         # give up the final sync after this and keep serving from the old runner
+          COMMIT_MAX = 75        # after commit, a silent new runner is assumed live
+          LAST_CALL = 300        # below this many seconds left, partial readiness beats an outage
+
+          STAND_DOWN, FAILED = 3, 4
+
+
+          def log(m):
+              print(f"[HANDOFF] {m}", flush=True)
+
+
+          def run(cmd, timeout=120, inp=None):
+              try:
+                  r = subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=timeout)
+                  return r.returncode, r.stdout, r.stderr
+              except subprocess.TimeoutExpired:
+                  return 124, "", "timeout"
+
+
+          def out(cmd, timeout=60):
+              return run(cmd, timeout)[1].strip()
+
+
+          def save(path, obj):
+              tmp = path + ".tmp"
+              with open(tmp, "w") as f:
+                  json.dump(obj, f)
+              os.chmod(tmp, 0o600 if path.startswith(ROOT) else 0o644)
+              os.replace(tmp, path)
+
+
+          def load(path, default=None):
+              try:
+                  with open(path) as f:
+                      return json.load(f)
+              except (OSError, ValueError):
+                  return default
+
+
+          def derive_key(token):
+              """The dispatch input is only a public nonce; the real key needs CF_TUNNEL_TOKEN, which both runners hold."""
+              if not token.startswith("v2-"):
+                  return token
+              return hmac.new(os.environ["CF_TUNNEL_TOKEN"].encode(), token.encode(), hashlib.sha256).hexdigest()
+
+
+          # ---------------------------------------------------------------- docker helpers
+          def containers(all_=False):
+              ids = out(["docker", "ps", "-q"] + (["-a"] if all_ else [])).split()
+              if not ids:
+                  return []
+              try:
+                  items = json.loads(run(["docker", "inspect"] + ids)[1] or "[]")
+              except ValueError:
+                  items = []
+              res = []
+              for c in items:
+                  lb = c["Config"].get("Labels") or {}
+                  svc = lb.get("com.docker.swarm.service.name", "")
+                  name = c["Name"].lstrip("/")
+                  image = c["Config"].get("Image", "")
+                  res.append({
+                      "id": c["Id"], "name": name, "image": image, "service": svc,
+                      "project": lb.get("com.docker.compose.project", ""), "labels": lb, "state": c["State"],
+                      "infra": (svc or name) in CFG["infra"] or "coolify-helper" in image,
+                      "db": bool(DB_RE.search(image) or DB_RE.search(svc or name)) and not re.search("exporter|admin", image),
+                      "health": (c["State"].get("Health") or {}).get("Status", ""),
+                      "src": sorted({m["Source"] for m in c.get("Mounts", []) if m.get("RW", True) and m.get("Source", "").startswith((VOLROOT + "/", ROOT + "/"))}),
+                  })
+              return res
+
+
+          def api(method, path, body=None):
+              class C(http.client.HTTPConnection):
+                  def connect(self):
+                      self.sock = socket.socket(socket.AF_UNIX)
+                      self.sock.settimeout(60)
+                      self.sock.connect("/var/run/docker.sock")
+              c = C("localhost")
+              c.request(method, path, json.dumps(body) if body is not None else None, {"Content-Type": "application/json"})
+              r = c.getresponse()
+              data = r.read()
+              try:
+                  return r.status, json.loads(data or b"null")
+              except ValueError:
+                  return r.status, data.decode(errors="replace")
+
+
+          def fingerprint():
+              return sorted(f"{c['name']}|{c['image']}" for c in containers() if not c["infra"])
+
+
+          # ---------------------------------------------------------------- OLD runner: snapshot side
+          def export_engine():
+              """Swarm services and compose projects are engine state, not files, so record how to recreate them."""
+              data = {"services": [], "compose": []}
+              code, svcs = api("GET", "/services")
+              if code == 200:
+                  nets = {n["Id"]: n["Name"] for n in api("GET", "/networks")[1]}
+                  for s in svcs:
+                      spec = s["Spec"]
+                      if spec["Name"] in CFG["infra"]:
+                          continue
+                      for holder in (spec.get("TaskTemplate", {}), spec):
+                          for n in holder.get("Networks") or []:
+                              n["Target"] = nets.get(n["Target"], n["Target"])
+                      data["services"].append(spec)
+              seen = {}
+              for c in containers():
+                  lb = c["labels"]
+                  if c["infra"] or not c["project"] or c["project"] in seen:
+                      continue
+                  seen[c["project"]] = {"project": c["project"], "dir": lb.get("com.docker.compose.project.working_dir", ""),
+                                        "files": [f for f in lb.get("com.docker.compose.project.config_files", "").split(",") if f],
+                                        "env": [f for f in lb.get("com.docker.compose.project.environment_file", "").split(",") if f]}
+              data["compose"] = list(seen.values())
+              data["services"].sort(key=lambda s: s["Name"])
+              data["compose"].sort(key=lambda s: s["project"])
+              if data != load(SPECS):
+                  save(SPECS, data)
+              return data
+
+
+          def probe(host, port=80):
+              """HTTP status an app gives through the local proxy. Follows the http->https redirect locally."""
+              def one(tls):
+                  if tls:
+                      ctx = ssl._create_unverified_context()
+                      c = http.client.HTTPSConnection("127.0.0.1", 443, timeout=6, context=ctx)
+                      c.sock = ctx.wrap_socket(socket.create_connection(("127.0.0.1", 443), 6), server_hostname=host)
+                  else:
+                      c = http.client.HTTPConnection("127.0.0.1", port, timeout=6)
+                  c.request("GET", "/", headers={"Host": host, "User-Agent": "handoff-probe", "X-Forwarded-Proto": "https"})
+                  r = c.getresponse()
+                  return r.status, r.getheader("Location") or ""
+              try:
+                  code, loc = one(False)
+                  if code in (301, 302, 307, 308) and loc.startswith(f"https://{host}"):
+                      try:
+                          code = one(True)[0]
+                      except OSError:
+                          pass
+                  return code
+              except (OSError, http.client.HTTPException):
+                  return 0
+
+
+          def panel_ok():
+              try:
+                  c = http.client.HTTPConnection("127.0.0.1", CFG["panel"], timeout=5)
+                  c.request("GET", "/")
+                  return c.getresponse().status < 500
+              except (OSError, http.client.HTTPException):
+                  return False
+
+
+          def app_hosts():
+              try:
+                  with open(f"{CTL}/app_map.txt") as f:
+                      return [l.split("\t")[0].strip() for l in f if l.strip()]
+              except OSError:
+                  return []
+
+
+          BAD = (0, 404, 500, 502, 503, 504)
+
+
+          def tar_paths(dest, paths, extra=(), level="-1"):
+              """Exact copy of paths. tar exit 1 only means 'a file changed while reading'."""
+              lst = dest + ".lst"
+              with open(lst, "w") as f:
+                  f.write("\0".join(p.lstrip("/") for p in paths) + "\0")
+              r = subprocess.run(["tar", "--numeric-owner", "--xattrs", "-I", f"zstd -T0 {level}", *extra, "-C", "/", "-cpf", dest,
+                                  "--null", "-T", lst], capture_output=True, text=True)
+              os.unlink(lst)
+              if r.returncode > 1:
+                  raise RuntimeError(f"tar failed: {r.stderr[-300:]}")
+
+
+          def paused(ids, fn):
+              """Freeze containers while copying, so every database gets a crash-consistent image it can recover from."""
+              got = []
+              try:
+                  for i in ids:
+                      if run(["docker", "pause", i])[0] == 0:
+                          got.append(i)
+                  subprocess.run(["sync"])
+                  return fn()
+              finally:
+                  if got:
+                      run(["docker", "unpause"] + got)
+
+
+          def in_registry(ref):
+              return run(["docker", "manifest", "inspect", ref], timeout=20)[0] == 0
+
+
+          def prepare():
+              shutil.rmtree(STAGE, ignore_errors=True)
+              os.makedirs(STAGE, mode=0o700)
+              for f in ("p2p_ack", "p2p_fail", "p2p_draining"):
+                  if os.path.exists(f"{CTL}/{f}"):
+                      os.unlink(f"{CTL}/{f}")
+              open(MARKER, "w").close()
+              cs = containers()
+              apps = [c for c in cs if not c["infra"]]
+              engine = export_engine()
+
+              # Images built here (git deploys) exist in no registry; carry them so the new runner need not rebuild.
+              refs = sorted({s["TaskTemplate"]["ContainerSpec"]["Image"].split("@")[0] for s in engine["services"]
+                             if s["TaskTemplate"].get("ContainerSpec")} | {c["image"].split("@")[0] for c in apps})
+              refs = [r for r in refs if r and not r.startswith("sha256:")]
+              have = [r for r in refs if run(["docker", "image", "inspect", r])[0] == 0]
+              from concurrent.futures import ThreadPoolExecutor
+              with ThreadPoolExecutor(8) as ex:
+                  local = [r for r, ok in zip(have, ex.map(in_registry, have)) if not ok]
+              if local:
+                  rc, _, err = run(["docker", "save", "-o", f"{STAGE}/images.tar"] + local, timeout=600)
+                  if rc:
+                      raise RuntimeError(f"docker save failed: {err[-300:]}")
+              log(f"{len(local)} locally built/private image(s) packed")
+
+              dbs = [c for c in apps if c["db"] and c["src"]]
+              src = sorted({s for c in dbs for s in c["src"]})
+              if src:
+                  users = [c["id"] for c in apps if set(c["src"]) & set(src)]
+                  t = time.time()
+                  paused(users, lambda: tar_paths(f"{STAGE}/db.tar.zst", src))
+                  log(f"{len(src)} database volume(s) copied, paused for {time.time() - t:.1f}s")
+              with open(f"{CTL}/db_excludes.txt", "w") as f:
+                  f.write("".join(re.sub(r"([\\*?\[\]])", r"\\\1", s) + "\n" for s in src))
+
+              exp = {"containers": [], "services": [], "hosts": {}, "fingerprint": fingerprint()}
+              for c in apps:
+                  if c["project"] and not c["service"]:
+                      exp["containers"].append({"name": c["name"], "healthy": c["health"] == "healthy"})
+              for line in out(["docker", "service", "ls", "--format", "{{.Name}} {{.Replicas}}"]).splitlines():
+                  n, rep = line.split()[:2]
+                  if n not in CFG["infra"] and not rep.startswith("0/"):
+                      exp["services"].append(n)
+              for h in app_hosts():
+                  code = probe(h)
+                  if code not in (0, 502, 503, 504):
+                      exp["hosts"][h] = code
+                  else:
+                      log(f"{h} is already down here (HTTP {code}); it will not block the handoff")
+              save(f"{STAGE}/expected.json", exp)
+              save(EXPECTED, exp)
+              log(f"new runner must bring up {len(exp['containers'])} container(s), {len(exp['services'])} service(s), {len(exp['hosts'])} URL(s)")
+
+
+          def busy():
+              if PLATFORM == "dokploy":
+                  cid = out(["docker", "ps", "-q", "--filter", "name=dokploy-postgres"]).split()
+                  cmd = ["docker", "exec", cid[0] if cid else "none", "psql", "-U", "dokploy", "-d", "dokploy", "-tAc",
+                         "SELECT count(*) FROM deployment WHERE status='running'"]
+              else:
+                  cmd = ["docker", "exec", "coolify-db", "sh", "-c", 'psql -U "${POSTGRES_USER:-coolify}" -d "${POSTGRES_DB:-coolify}" -tAc '
+                         "\"SELECT count(*) FROM application_deployment_queues WHERE status IN ('queued','in_progress')\""]
+              n = out(cmd, 15)
+              return n.isdigit() and int(n) > 0
+
+
+          # ---------------------------------------------------------------- OLD runner: control server
+          GATE_LOC = """
+                        location = /_handoff_gate {
+                          internal;
+                          proxy_pass http://127.0.0.1:9992/gate;
+                          proxy_pass_request_body off;
+                          proxy_set_header Content-Length "";
+                          proxy_set_header X-Gate-Method $request_method;
+                          proxy_read_timeout 100s;
+                        }
+                        location @handoff_forward {
+                          resolver 1.1.1.1 8.8.8.8 ipv6=off valid=10s;
+                          proxy_pass https://$host;
+                          proxy_http_version 1.1;
+                          proxy_ssl_server_name on;
+                          proxy_ssl_name $host;
+                          proxy_read_timeout 100s;
+                          proxy_set_header Host $host;
+                          proxy_set_header Connection "";
+                          proxy_set_header X-Handoff-Hop 1;
+                          proxy_set_header CDN-Loop "";
+                          proxy_set_header CF-Connecting-IP "";
+                          proxy_set_header CF-Ray "";
+                          proxy_set_header CF-Visitor "";
+                          proxy_set_header CF-IPCountry "";
+                          proxy_set_header CF-Warp-Tag-Id "";
+                          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                        }"""
+          NGX = f"{CTL}/nginx.conf"
+
+
+          def ngx_write(txt):
+              prev = open(NGX).read()
+              with open(NGX, "w") as f:      # in place: the file is bind-mounted
+                  f.write(txt)
+              if run(["docker", "exec", "cf-auto-proxy", "nginx", "-t"])[0] != 0:
+                  with open(NGX, "w") as f:
+                      f.write(prev)
+                  return False
+              return run(["docker", "exec", "cf-auto-proxy", "nginx", "-s", "reload"])[0] == 0
+
+
+          def ngx_control(txt, base):
+              loc = f"\n              location {base}/ {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; proxy_buffering off; proxy_read_timeout 900s; }}"
+              return re.sub(r"(?m)^(\s*server\s*\{)", lambda m: m.group(1) + loc, txt)
+
+
+          def ngx_gated(txt):
+              txt = re.sub(r"(?m)^(\s*)(proxy_pass http://127\.0\.0\.1:(?:80|8000|6001|6002);)",
+                           r"\1auth_request /_handoff_gate;\n\1error_page 401 = @handoff_forward;\n\1\2", txt)
+              return re.sub(r"(?m)^(\s*server\s*\{)", lambda m: m.group(1) + GATE_LOC, txt)
+
+
+          class Old:
+              def __init__(self, nonce, snap, deadline):
+                  self.key, self.base = derive_key(nonce), f"/_p2p_handoff_{nonce}"
+                  self.snap, self.deadline = snap, deadline
+                  self.state, self.reason, self.stage = "serving", "", ""
+                  self.gate, self.pending = "open", 0           # open | hold | forward
+                  self.cv = threading.Condition()
+                  self.hold_t = self.commit_t = 0
+                  self.exp = load(EXPECTED, {})
+                  self.plain = open(NGX).read()
+                  if not ngx_write(ngx_control(self.plain, self.base)):
+                      log("nginx rejected the control route")
+                  self.write()
+
+              def info(self):
+                  return {"state": self.state, "reason": self.reason, "remaining": int(self.deadline - time.time())}
+
+              def write(self):
+                  save(f"{CTL}/handoff_state.json", self.info())
+
+              def fail(self, why, state="failed"):
+                  with self.cv:
+                      if self.state in ("failed", "aborted", "done", "draining"):
+                          return
+                      self.state, self.reason, self.gate = state, why, "open"
+                      self.cv.notify_all()
+                  log(f"attempt ended: {why}. Still serving from this runner, nothing dropped.")
+                  self.write()
+                  open(f"{CTL}/p2p_fail", "w").close()
+
+              def start_final(self):
+                  with self.cv:
+                      if self.state != "serving":
+                          return
+                      self.state = "syncing"
+                  self.write()
+                  threading.Thread(target=self._final, daemon=True).start()
+
+              def _final(self):
+                  try:
+                      if fingerprint() != self.exp.get("fingerprint"):
+                          return self.fail("apps were deployed or changed during the handoff; a fresh snapshot is needed")
+                      with self.cv:
+                          self.gate, self.hold_t = "hold", time.time()
+                      if not ngx_write(ngx_gated(ngx_control(self.plain, self.base))):
+                          return self.fail("nginx rejected the write-hold config")
+                      log("holding new writes (POST/PUT/PATCH/DELETE); reads keep flowing")
+                      time.sleep(2)
+                      self.bundle()
+                      with self.cv:
+                          if self.state == "syncing":
+                              self.state = "synced"
+                      self.write()
+                  except Exception as e:
+                      self.fail(f"final sync error: {e}")
+
+              def bundle(self):
+                  apps = [c for c in containers() if not c["infra"]]
+                  users = {}
+                  for c in apps:
+                      for s in c["src"]:
+                          users.setdefault(s, []).append(c)
+                  full, incr = [], []
+                  for s, cs in users.items():
+                      ch = [p for p in run(["find", s, "-cnewer", MARKER, "-print0"], 60)[1].split("\0") if p]
+                      if any(c["db"] for c in cs):
+                          full.append(s)
+                      elif not ch:
+                          continue
+                      elif all("/wp-content/" in p + "/" for p in ch):
+                          incr += [p for p in ch if "/wp-content/cache/" not in p]
+                      else:
+                          full.append(s)
+                  full.sort()
+                  d = f"{CTL}/final"
+                  shutil.rmtree(d, ignore_errors=True)
+                  os.makedirs(d, mode=0o700)
+                  ids = sorted({c["id"] for s in full for c in users[s]})
+                  t = time.time()
+
+                  def copy():
+                      if full:
+                          tar_paths(f"{d}/full.tar.zst", full)
+                      if incr:
+                          tar_paths(f"{d}/incr.tar.zst", incr, ["--no-recursion"])
+                  paused(ids, copy)
+                  save(f"{d}/meta.json", {"full": full, "incr": len(incr)})
+                  if subprocess.run(["tar", "-C", d, "-cf", f"{CTL}/final.tar", "."]).returncode:
+                      raise RuntimeError("could not pack the final bundle")
+                  shutil.rmtree(d)
+                  log(f"final sync ready in {time.time() - t:.1f}s: {len(full)} full volume(s), {len(incr)} changed file(s), {os.path.getsize(CTL + '/final.tar'):,} bytes")
+
+              def commit(self):
+                  with self.cv:
+                      if self.state == "synced":
+                          self.state, self.commit_t = "committed", time.time()
+                      ok = self.state == "committed"
+                  self.write()
+                  return ok
+
+              def ack(self):
+                  with self.cv:
+                      if self.state != "committed":
+                          return self.state in ("draining", "done")
+                      self.state = "draining"
+                  self.write()
+                  open(f"{CTL}/p2p_draining", "w").close()      # tells the watchdog not to restart cloudflared
+                  threading.Thread(target=self._drain, daemon=True).start()
+                  return True
+
+              def _drain(self):
+                  log("new runner is on the tunnel; draining this one")
+                  try:
+                      pid = int(open(f"{CTL}/cloudflared.pid").read())
+                      os.kill(pid, signal.SIGTERM)              # leaves the edge at once, finishes in-flight requests
+                  except (OSError, ValueError):
+                      pid = 0
+                  time.sleep(2)
+                  with self.cv:
+                      self.gate = "forward"
+                      self.cv.notify_all()
+                      log(f"forwarding {self.pending} held write(s) to the new runner")
+                  end = time.time() + 40
+                  while time.time() < end and pid:
+                      try:
+                          os.kill(pid, 0)
+                          if open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z":
+                              break
+                      except OSError:
+                          break
+                      time.sleep(0.5)
+                  self.state = "done"
+                  self.write()
+                  open(f"{CTL}/p2p_ack", "w").close()
+
+              def tick(self):
+                  while True:
+                      time.sleep(1)
+                      now = time.time()
+                      if self.state in ("syncing", "synced") and self.hold_t and now - self.hold_t > HOLD_MAX:
+                          self.fail(f"final sync took over {HOLD_MAX}s")
+                      elif self.state == "committed" and now - self.commit_t > COMMIT_MAX:
+                          self.ack()
+
+              def gate_wait(self, method):
+                  if method in ("GET", "HEAD", "OPTIONS"):
+                      return 200
+                  with self.cv:
+                      self.pending += 1
+                      self.cv.wait_for(lambda: self.gate != "hold", REQ_HOLD_MAX)
+                      self.pending -= 1
+                      return {"open": 200, "forward": 401}.get(self.gate, 500)
+
+
+          def server(nonce, snap, deadline):
+              old = Old(nonce, snap, float(deadline))
+
+              class H(http.server.BaseHTTPRequestHandler):
+                  def log_message(self, *a):
+                      pass
+
+                  def rep(self, code, body=b"", ctype="application/json"):
+                      if isinstance(body, dict):
+                          body = json.dumps(body).encode()
+                      self.send_response(code)
+                      self.send_header("Content-Type", ctype)
+                      self.send_header("Content-Length", str(len(body)))
+                      self.end_headers()
+                      self.wfile.write(body)
+
+                  def authed(self):
+                      return hmac.compare_digest(self.headers.get("X-Handoff-Token", ""), old.key)
+
+                  def file(self, path):
+                      with open(path, "rb") as f:
+                          self.send_response(200)
+                          self.send_header("Content-Type", "application/octet-stream")
+                          self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+                          self.end_headers()
+                          shutil.copyfileobj(f, self.wfile, 4 << 20)
+
+                  def do_GET(self):
+                      if not self.authed():
+                          return self.rep(403)
+                      p = self.path[len(old.base):] if self.path.startswith(old.base) else ""
+                      if p == "/health":
+                          return self.rep(200, b"handoff-ok", "text/plain")
+                      if p == "/state":
+                          st = self.headers.get("X-Handoff-Stage", "")
+                          if st and st != old.stage:
+                              old.stage = st
+                              log(f"new runner: {st}")
+                          return self.rep(200, dict(old.info(), handoff=1))
+                      if p == "/snapshot.tar.zst" and os.path.exists(old.snap):
+                          return self.file(old.snap)
+                      if p == "/final.tar" and old.state == "synced":
+                          return self.file(f"{CTL}/final.tar")
+                      self.rep(404)
+
+                  def do_POST(self):
+                      self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                      if not self.authed():
+                          return self.rep(403)
+                      p = self.path[len(old.base):] if self.path.startswith(old.base) else ""
+                      if p == "/final":
+                          old.start_final()
+                      elif p == "/golive":
+                          if not old.commit():
+                              return self.rep(409, dict(old.info(), handoff=1))
+                      elif p == "/ack":
+                          if not old.ack():
+                              return self.rep(409, dict(old.info(), handoff=1))
+                      elif p == "/fail":
+                          old.fail("new runner gave up: " + self.headers.get("X-Handoff-Stage", "unknown"))
+                      else:
+                          return self.rep(404)
+                      self.rep(200, dict(old.info(), handoff=1))
+
+              class G(H):
+                  def do_GET(self):
+                      if self.path == "/abort":
+                          old.fail("this runner is out of time", "aborted") if old.state != "committed" else None
+                          return self.rep(200, old.info())
+                      self.rep(old.gate_wait(self.headers.get("X-Gate-Method", "GET")))
+                  do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_GET
+
+              class S(http.server.ThreadingHTTPServer):
+                  daemon_threads, request_queue_size = True, 512
+              threading.Thread(target=old.tick, daemon=True).start()
+              threading.Thread(target=S(("127.0.0.1", 9992), G).serve_forever, daemon=True).start()
+              log("control server ready")
+              S(("127.0.0.1", 9991), H).serve_forever()
+
+
+          # ---------------------------------------------------------------- NEW runner
+          def call(method, path, stage="", timeout=20):
+              """Returns the old runner's JSON, or None when it could not be reached. A foreign answer counts as unreachable."""
+              p = load(PENDING)
+              req = urllib.request.Request(f"{p['url']}/_p2p_handoff_{p['token']}{path}", method=method, data=b"" if method == "POST" else None,
+                                           headers={"X-Handoff-Token": derive_key(p["token"]), "X-Handoff-Stage": stage[:200].encode("ascii", "replace").decode(),
+                                                    "User-Agent": "curl/8.5.0"})
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      d = json.loads(r.read())
+              except urllib.error.HTTPError as e:
+                  try:
+                      d = json.loads(e.read())
+                  except ValueError:
+                      return None
+              except (OSError, ValueError, http.client.HTTPException):
+                  return None
+              return d if isinstance(d, dict) and d.get("handoff") else None
+
+
+          def newer_run():
+              """True when a later run of this workflow is alive, meaning this one is stale and must not go live."""
+              try:
+                  wf = re.search(r"/([^/@]+)@", os.environ["GITHUB_WORKFLOW_REF"]).group(1)
+                  req = urllib.request.Request(f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/{wf}/runs?per_page=15",
+                                               headers={"Authorization": f"Bearer {os.environ.get('ACTIONS_TOKEN', '')}", "User-Agent": "handoff"})
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      runs = json.loads(r.read())["workflow_runs"]
+                  return any(x["id"] > int(os.environ["GITHUB_RUN_ID"]) and x["status"] != "completed" for x in runs)
+              except Exception as e:
+                  log(f"could not list runs ({e})")
+                  return False
+
+
+          def stand_down(why):
+              log(f"standing down: {why}. The old runner stays in charge.")
+              open(f"{CTL}/standdown", "w").close()
+              return STAND_DOWN
+
+
+          def old_gone():
+              """The old runner stopped answering. Only take over if nobody newer will."""
+              if newer_run():
+                  return stand_down("a newer run is already active")
+              log("old runner is gone and no newer run exists; going live with the data already copied")
+              os.unlink(PENDING)
+              return 0
+
+
+          def no_snapshot():
+              """Direct transfer failed. If the old runner is alive let it retry instead of restoring older data."""
+              for _ in range(4):
+                  if call("POST", "/fail", "snapshot transfer failed"):
+                      return stand_down("snapshot transfer failed")
+                  time.sleep(5)
+              return old_gone()
+
+
+          def unpack_db():
+              f = f"{STAGE}/db.tar.zst"
+              if os.path.exists(f):
+                  subprocess.run(["tar", "--numeric-owner", "--xattrs", "-I", "zstd -d -T0", "-xpf", f, "-C", "/"], check=True)
+                  os.unlink(f)
+                  log("consistent database volumes unpacked")
+              if os.path.exists(f"{STAGE}/expected.json"):
+                  shutil.copy(f"{STAGE}/expected.json", EXPECTED)
+
+
+          def restore_engine():
+              if os.path.exists(f"{STAGE}/images.tar"):
+                  rc, _, err = run(["docker", "load", "-i", f"{STAGE}/images.tar"], 600)
+                  log("locally built images loaded" if rc == 0 else f"[WARN] docker load failed: {err[-200:]}")
+              shutil.rmtree(STAGE, ignore_errors=True)
+              if PLATFORM != "dokploy":
+                  return
+              data = load(SPECS, {"services": [], "compose": []})
+              have = set(out(["docker", "service", "ls", "--format", "{{.Name}}"]).split())
+              for spec in data["services"]:
+                  name = spec["Name"]
+                  if name in have:
+                      continue
+                  cs = spec.get("TaskTemplate", {}).get("ContainerSpec", {})
+                  if cs.get("Secrets") or cs.get("Configs"):
+                      log(f"[WARN] {name} uses Swarm secrets/configs, which cannot be copied; redeploy it from the panel")
+                      continue
+                  for n in (spec["TaskTemplate"].get("Networks") or []) + (spec.get("Networks") or []):
+                      if run(["docker", "network", "inspect", n["Target"]])[0]:
+                          run(["docker", "network", "create", "-d", "overlay", "--attachable", n["Target"]])
+                      n["Target"] = out(["docker", "network", "inspect", "-f", "{{.Id}}", n["Target"]])
+                  code, r = api("POST", "/services/create", spec)
+                  log(f"service {name} started" if code in (200, 201) else f"[WARN] service {name}: {r}")
+
+              jobs, dirs = [], set()
+              for p in data["compose"]:
+                  if p["files"] and all(os.path.exists(f) for f in p["files"]):
+                      cmd = ["docker", "compose", "-p", p["project"], "--project-directory", p["dir"]]
+                      for f in p["files"]:
+                          cmd += ["-f", f]
+                      for f in p["env"]:
+                          cmd += ["--env-file", f] if os.path.exists(f) else []
+                      jobs.append((p["project"], cmd, p["dir"]))
+                      dirs |= {p["dir"]} | {os.path.dirname(f) for f in p["files"]}
+              if not data["compose"]:          # backups made before engine export existed
+                  for f in out(["find", f"{ROOT}/compose", "-maxdepth", "4", "-name", "docker-compose.yml"]).splitlines():
+                      d = os.path.dirname(f)
+                      jobs.append((os.path.basename(os.path.dirname(d)), ["docker", "compose", "-p", os.path.basename(os.path.dirname(d))], d))
+              for name, cmd, d in jobs:
+                  with open(f"/tmp/compose_restore_{name}.log", "w") as lf:
+                      subprocess.Popen(cmd + ["up", "-d"], cwd=d, stdout=lf, stderr=lf, start_new_session=True)
+                  log(f"compose stack {name} starting")
+
+
+          def not_ready():
+              exp = load(EXPECTED, {})
+              miss = [] if panel_ok() else ["panel"]
+              by = {c["name"]: c for c in containers()}
+              for e in exp.get("containers", []):
+                  c = by.get(e["name"])
+                  if not c or not c["state"].get("Running") or c["state"].get("Restarting") or c["state"].get("Paused"):
+                      miss.append(e["name"])
+                  elif c["health"] == "starting" or (e["healthy"] and c["health"] != "healthy"):
+                      miss.append(f"{e['name']} (health {c['health'] or 'none'})")
+              reps = dict(l.split()[:2] for l in out(["docker", "service", "ls", "--format", "{{.Name}} {{.Replicas}}"]).splitlines() if len(l.split()) > 1)
+              for s in exp.get("services", []):
+                  a, _, b = reps.get(s, "0/1").partition("/")
+                  if a != b:
+                      miss.append(f"service {s} {a}/{b}")
+              for h, was in exp.get("hosts", {}).items():
+                  code = probe(h)
+                  if code in BAD and code != was:
+                      miss.append(f"{h} (HTTP {code})")
+              return miss
+
+
+          def check():
+              """0 ready, 1 wait, 3 stand down. Needs three clean passes in a row."""
+              st = load(f"{CTL}/check.json", {"ok": 0, "last": "", "seen": time.time(), "t0": time.time()})
+              legacy = not load(PENDING)["token"].startswith("v2-")
+              miss = not_ready()
+              msg = "all apps ready" if not miss else f"waiting for {len(miss)}: " + ", ".join(miss[:6])
+              if msg != st["last"]:
+                  log(msg)
+              st["ok"], st["last"] = (0 if miss else st["ok"] + 1), msg
+              if legacy:
+                  save(f"{CTL}/check.json", st)
+                  return 0 if st["ok"] >= 3 or time.time() - st["t0"] > 90 else 1
+              r = call("GET", "/state", msg)
+              now = time.time()
+              if r:
+                  st["seen"] = now
+                  if r["state"] in ("failed", "aborted"):
+                      return stand_down(r["reason"])
+              elif now - st["seen"] > 90:
+                  return old_gone()
+              save(f"{CTL}/check.json", st)
+              if r and r["remaining"] < LAST_CALL and "panel" not in miss:
+                  log("old runner is nearly out of time; going live with what is ready")
+                  return 0
+              return 0 if st["ok"] >= 3 and r else 1
+
+
+          def final():
+              if not load(PENDING)["token"].startswith("v2-"):
+                  return 0
+              t0, r = time.time(), None
+              call("POST", "/final", "requesting final sync")
+              while time.time() - t0 < HOLD_MAX + 20:
+                  r = call("GET", "/state", "final sync")
+                  if r and r["state"] in ("failed", "aborted"):
+                      return stand_down(r["reason"])
+                  if r and r["state"] == "serving":
+                      call("POST", "/final", "requesting final sync")
+                  if r and r["state"] == "synced":
+                      break
+                  time.sleep(0.7)
+              else:
+                  return stand_down("final sync did not finish") if r else old_gone()
+              try:
+                  p, d = load(PENDING), f"{CTL}/final_in"
+                  shutil.rmtree(d, ignore_errors=True)
+                  os.makedirs(d, mode=0o700)
+                  rc = subprocess.run(["curl", "-fsS", "--retry", "3", "--retry-all-errors", "--max-time", "120", "-K", "-", "-o", f"{d}/f.tar",
+                                       f"{p['url']}/_p2p_handoff_{p['token']}/final.tar"],
+                                      input=f'header = "X-Handoff-Token: {derive_key(p["token"])}"\n', text=True).returncode
+                  if rc or subprocess.run(["tar", "-C", d, "-xf", f"{d}/f.tar"]).returncode:
+                      raise RuntimeError("final bundle download failed")
+                  apply_bundle(d)
+                  shutil.rmtree(d)
+                  ok = 0
+                  while ok < 2:
+                      miss = not_ready()
+                      ok = 0 if miss else ok + 1
+                      r = call("GET", "/state", "restarted with final data" + (": " + ", ".join(miss[:4]) if miss else ""))
+                      if r and r["state"] in ("failed", "aborted"):
+                          return stand_down(r["reason"])
+                      if r and r["remaining"] < LAST_CALL - 120 and "panel" not in miss:
+                          break
+                      if time.time() - t0 > HOLD_MAX + 20:
+                          raise RuntimeError("apps did not come back after the final sync: " + ", ".join(miss[:4]))
+                      time.sleep(1)
+                  log(f"final data applied and verified in {time.time() - t0:.0f}s")
+                  return 0
+              except Exception as e:
+                  call("POST", "/fail", str(e))
+                  return stand_down(str(e))
+
+
+          def apply_bundle(d):
+              meta = load(f"{d}/meta.json")
+              full = set(meta["full"])
+              for s in full:                      # guard: this wipes directories
+                  if not s.startswith((VOLROOT + "/", ROOT + "/")) or ".." in s:
+                      raise RuntimeError(f"refusing path {s}")
+              x = ["--numeric-owner", "--xattrs", "-I", "zstd -d -T0", "-C", "/", "-xpf"]
+              hit = [c for c in containers(True) if not c["infra"] and set(c["src"]) & full]
+              live = [c for c in hit if c["state"].get("Running")]
+              for c in live:                      # frozen containers can neither write nor flush over the new data
+                  if run(["docker", "pause", c["id"]])[0]:
+                      run(["docker", "kill", c["id"]])
+              if full:
+                  for s in full:
+                      if os.path.isdir(s):
+                          subprocess.run(["find", s, "-mindepth", "1", "-delete"], check=True)
+                  subprocess.run(["tar", *x, f"{d}/full.tar.zst"], check=True)
+              if meta["incr"]:
+                  subprocess.run(["tar", *x, f"{d}/incr.tar.zst"], check=True)
+              if live:
+                  run(["docker", "kill"] + [c["id"] for c in live])
+              plain = [c for c in live if not c["service"]]       # Swarm replaces its own tasks
+              dbs = [c["id"] for c in plain if c["db"]]
+              if dbs:
+                  run(["docker", "start"] + dbs)
+                  end = time.time() + 25
+                  while time.time() < end and any(c["health"] == "starting" for c in containers() if c["id"] in dbs):
+                      time.sleep(0.5)
+              rest = [c["id"] for c in plain if not c["db"]]
+              if rest:
+                  run(["docker", "start"] + rest)
+              log(f"{len(full)} volume(s) replaced, {meta['incr']} file(s) updated, {len(live)} container(s) restarted")
+
+
+          def golive():
+              if not os.path.exists(PENDING):
+                  return 0
+              if not load(PENDING)["token"].startswith("v2-"):
+                  try:                            # first run after upgrading from the previous workflow version
+                      p = load(PENDING)
+                      urllib.request.urlopen(urllib.request.Request(f"{p['url']}/_p2p_handoff_{p['token']}/ack", data=b"", method="POST",
+                                                                    headers={"X-Handoff-Token": p["token"], "User-Agent": "curl/8.5.0"}), timeout=10).read()
+                  except OSError:
+                      pass
+                  os.unlink(PENDING)
+                  return 0
+              for _ in range(10):
+                  r = call("POST", "/golive", "going live", 8)
+                  if r:
+                      return 0 if r["state"] == "committed" else stand_down(r["reason"] or r["state"])
+                  time.sleep(2)
+              return old_gone()
+
+
+          def ack():
+              """Tunnel was just started here. Confirm it is registered, then release the old runner."""
+              if not os.path.exists(PENDING):
+                  return 0
+              end, up = time.time() + 50, False
+              while time.time() < end and not up:
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:20299/ready", timeout=3) as r:
+                          up = json.loads(r.read()).get("readyConnections", 0) >= 2
+                  except (OSError, ValueError):
+                      pass
+                  time.sleep(0.5)
+              if not up:
+                  try:
+                      os.kill(int(open(f"{CTL}/cloudflared.pid").read()), signal.SIGKILL)
+                  except (OSError, ValueError):
+                      pass
+                  call("POST", "/fail", "tunnel did not connect")
+                  return stand_down("tunnel did not connect")
+              time.sleep(1)
+              end = time.time() + 40
+              while time.time() < end:
+                  if call("POST", "/ack", "live", 8):
+                      log("old runner released; this runner now serves everything")
+                      break
+                  time.sleep(0.5)
+              os.unlink(PENDING)
+              return 0
+
+
+          def give_up():
+              """0 when the old runner took responsibility, 1 when nobody did."""
+              if not os.path.exists(PENDING):
+                  return 1
+              for _ in range(5):
+                  if call("POST", "/fail", "job ended early"):
+                      return 0
+                  time.sleep(3)
+              return 0 if newer_run() else 1
+
+
+          if __name__ == "__main__":
+              cmd, args = sys.argv[1], sys.argv[2:]
+              if cmd == "key":
+                  print(derive_key(args[0]))
+              elif cmd == "busy":
+                  sys.exit(0 if busy() else 1)
+              else:
+                  fn = {"prepare": prepare, "server": server, "export-engine": export_engine, "no-snapshot": no_snapshot, "unpack-db": unpack_db,
+                        "restore-engine": restore_engine, "check": check, "final": final, "golive": golive, "ack": ack, "give-up": give_up}[cmd]
+                  rc = fn(*args)
+                  sys.exit(rc if isinstance(rc, int) else 0)
+          HOPYEOF
+          HKEY=""
+          if [ "$ENABLE_SYNC" = "true" ] && [ -n "${HANDOFF_URL:-}" ] && [ -n "${HANDOFF_TOKEN:-}" ] && [ -n "$CF_TUNNEL_TOKEN" ]; then
+            HKEY=$(python3 /tmp/handoff.py key "$HANDOFF_TOKEN")
+            echo "::add-mask::$HKEY"
+            python3 -c 'import json,sys; json.dump({"url": sys.argv[1].rstrip("/"), "token": sys.argv[2]}, open("/tmp/cf_router/pending.json", "w"))' "$HANDOFF_URL" "$HANDOFF_TOKEN"
+          fi
+
           if [ "$FREE_DISK" = "true" ]; then
             nohup sudo bash -c 'rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache /usr/local/lib/node_modules /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium /usr/local/share/edge_driver /usr/local/share/gecko_driver /usr/local/share/chromedriver /usr/local/share/vcpkg /usr/local/share/phantomjs* /usr/local/julia* /usr/local/.ghcup /usr/share/miniconda /opt/az /usr/local/aws-cli /usr/local/aws-sam-cli /usr/local/google-cloud-sdk /usr/share/gradle* /usr/share/apache-maven* /usr/share/ant /usr/share/sbt /usr/share/kotlinc /usr/lib/jvm /usr/lib/firefox /opt/google/chrome /opt/microsoft/msedge /home/runner/.rustup /home/runner/.cargo /usr/local/lib/heroku /var/log/journal/* && apt-get clean' >/dev/null 2>&1 &
           fi
@@ -871,30 +1779,30 @@ jobs:
             sudo mv /tmp/restore_parts /tmp/hist_parts 2>/dev/null || true
             sudo rm -rf /tmp/restore_parts
             mkdir -p /tmp/restore_parts
-            if [ -n "${HANDOFF_URL:-}" ] && [ -n "${HANDOFF_TOKEN:-}" ]; then
+            if [ -n "$HKEY" ]; then
               echo "[P2P-HANDOFF] Attempting direct transfer from old runner (${HANDOFF_URL})..."
               nohup bash -c '
                 set +e
-                HURL="$1"; HTOK="$2"
+                HURL="$1"; HTOK="$2"; HKEY="$3"
                 OUT="/tmp/restore_parts/p2p_snapshot.tar.zst"
                 P2P_OK=0
                 for _ in $(seq 1 20); do
-                  if curl -fsS --max-time 5 -H "X-Handoff-Token: ${HTOK}" "${HURL}/_p2p_handoff_${HTOK}/health" >/dev/null 2>&1; then
+                  if curl -fsS --max-time 5 -H "X-Handoff-Token: ${HKEY}" "${HURL}/_p2p_handoff_${HTOK}/health" >/dev/null 2>&1; then
                     break
                   fi
                   sleep 2
                 done
-                if curl -fsSL --retry 2 --retry-delay 2 --max-time 900 -H "X-Handoff-Token: ${HTOK}" -o "${OUT}.part" "${HURL}/_p2p_handoff_${HTOK}/snapshot.tar.zst" && [ -s "${OUT}.part" ] && zstd -t -q "${OUT}.part" 2>/dev/null; then
+                if curl -fsSL --retry 2 --retry-delay 2 --max-time 900 -H "X-Handoff-Token: ${HKEY}" -o "${OUT}.part" "${HURL}/_p2p_handoff_${HTOK}/snapshot.tar.zst" && [ -s "${OUT}.part" ] && zstd -t -q "${OUT}.part" 2>/dev/null; then
                   mv "${OUT}.part" "${OUT}"
                   echo "p2p" > /tmp/restore_parts/_fmt
-                  echo "${HURL}" > /tmp/restore_parts/_p2p_url
-                  echo "${HTOK}" > /tmp/restore_parts/_p2p_tok
                   echo "0" > /tmp/restore_parts/dl_rc
                   echo "[P2P-HANDOFF] Direct transfer verified successfully!"
                   P2P_OK=1
                 else
                   rm -f "${OUT}.part"
-                  echo "[P2P-HANDOFF] Direct transfer failed or unavailable — falling back to GitHub Releases safety backup..."
+                  echo "[P2P-HANDOFF] Direct transfer failed or unavailable — checking whether the old runner is still in charge..."
+                  sudo -E python3 /tmp/handoff.py no-snapshot
+                  if [ $? -eq 3 ]; then echo 3 > /tmp/restore_parts/dl_rc; exit 0; fi
                 fi
                 if [ "$P2P_OK" = "0" ] && [ -n "${GH_TOKEN:-}" ] && [ -n "${GH_REPO:-}" ]; then
                   python3 /tmp/gh_release_sync.py check_token /tmp || echo "[WARN] BACKUP_GH_TOKEN may be expired/invalid — check token!"
@@ -903,7 +1811,7 @@ jobs:
                 elif [ "$P2P_OK" = "0" ]; then
                   echo "1" > /tmp/restore_parts/dl_rc
                 fi
-              ' _ "$HANDOFF_URL" "$HANDOFF_TOKEN" >/tmp/restore_parts/dl.log 2>&1 &
+              ' _ "$HANDOFF_URL" "$HANDOFF_TOKEN" "$HKEY" >/tmp/restore_parts/dl.log 2>&1 &
             elif [ -n "$GH_TOKEN" ] && [ -n "$GH_REPO" ]; then
               python3 /tmp/gh_release_sync.py check_token /tmp || echo "[WARN] BACKUP_GH_TOKEN may be expired/invalid — check token!"
               nohup bash -c 'set +e; python3 -u /tmp/gh_release_sync.py download /tmp/restore_parts; echo $? > /tmp/restore_parts/dl_rc' >/tmp/restore_parts/dl.log 2>&1 &
@@ -922,7 +1830,9 @@ jobs:
           GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
           GH_REPO: ${{ secrets.BACKUP_REPO }}
           RESTORE_VER: ${{ inputs.restore_snapshot }}
+          ACTIONS_TOKEN: ${{ github.token }}
         run: |
+          ho() { sudo -E python3 /tmp/handoff.py "$@"; }
           t0=$(date +%s)
           if [ -z "$CF_TUNNEL_TOKEN" ]; then
             echo "ERROR: CF_TUNNEL_TOKEN secret is missing!"
@@ -986,6 +1896,8 @@ jobs:
 
           if [ "$ENABLE_SYNC" = "true" ]; then
             WAIT_START=$(date +%s)
+            WAIT_MAX=300
+            if [ -f /tmp/cf_router/pending.json ]; then WAIT_MAX=900; fi
             LAST_LOG_EPOCH=0
             echo "[WAIT] Waiting for pre-fetch / P2P handoff status..."
             while [ ! -f /tmp/restore_parts/_fmt ] && [ ! -f /tmp/restore_parts/dl_rc ]; do
@@ -1002,8 +1914,8 @@ jobs:
                 echo "2" > /tmp/restore_parts/dl_rc
                 break
               fi
-              if [ "$EL_W" -ge 300 ]; then
-                echo "[WAIT][TIMEOUT] Pre-fetch did not finish in 300s — dumping dl.log and continuing:"
+              if [ "$EL_W" -ge "$WAIT_MAX" ]; then
+                echo "[WAIT][TIMEOUT] Pre-fetch did not finish in ${WAIT_MAX}s — dumping dl.log and continuing:"
                 cat /tmp/restore_parts/dl.log 2>/dev/null || true
                 echo "1" > /tmp/restore_parts/dl_rc
                 break
@@ -1015,11 +1927,19 @@ jobs:
               tail -n 10 /tmp/restore_parts/dl.log 2>/dev/null || true
             fi
           fi
+          if [ -f /tmp/cf_router/standdown ]; then
+            echo "[HANDOFF] Old runner keeps serving and will retry. Stopping this run without touching traffic."
+            exit 1
+          fi
           RESTORE_READY="false"
           if [ "$ENABLE_SYNC" = "true" ] && [ -f /tmp/restore_parts/_fmt ]; then
             RESTORE_READY="true"
           elif [ "$ENABLE_SYNC" = "true" ] && [ "$(cat /tmp/restore_parts/dl_rc 2>/dev/null)" = "0" ]; then
             RESTORE_READY="true"
+          fi
+          if [ "$RESTORE_READY" != "true" ] && [ -f /tmp/cf_router/pending.json ]; then
+            echo "[HANDOFF] No usable snapshot; leaving the old runner in charge."
+            exit 1
           fi
           if [ "$RESTORE_READY" = "true" ]; then
             echo "=== SNAPSHOT FOUND! Streaming & Parallel-Restoring /data/coolify + /var/lib/docker/volumes ==="
@@ -1030,14 +1950,10 @@ jobs:
             if [ "$FMT_TYPE" = "p2p" ]; then
               echo "[P2P-HANDOFF] Extracting direct runner-to-runner snapshot..."
               if sudo tar -I "zstd -d -T0" -xpf /tmp/restore_parts/p2p_snapshot.tar.zst -C /; then
-                if [ -f /tmp/restore_parts/_p2p_url ] && [ -f /tmp/restore_parts/_p2p_tok ]; then
-                  ACK_URL="$(cat /tmp/restore_parts/_p2p_url)"
-                  ACK_TOK="$(cat /tmp/restore_parts/_p2p_tok)"
-                  curl -fsS --max-time 10 -X POST -H "X-Handoff-Token: ${ACK_TOK}" "${ACK_URL}/_p2p_handoff_${ACK_TOK}/ack" >/dev/null 2>&1 || true
-                  echo "[P2P-HANDOFF] Sent ACK to old runner — handoff transfer complete!"
-                fi
+                ho unpack-db
               else
-                echo "[P2P-HANDOFF][ERROR] Extraction failed!"
+                echo "[P2P-HANDOFF][ERROR] Extraction failed! Leaving the old runner in charge."
+                exit 1
               fi
             elif [ "$FMT_TYPE" = "v4" ]; then
               python3 /tmp/gh_release_sync.py restore_v4 /tmp/restore_parts
@@ -1058,8 +1974,14 @@ jobs:
               -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
               nginx:alpine >/dev/null &
 
-            nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
-            echo $! > /tmp/cf_router/cloudflared.pid
+            if [ -f /tmp/cf_router/pending.json ]; then
+              echo "[HANDOFF] Tunnel stays off here until every app is ready; the old runner is serving all traffic."
+            else
+              nohup cloudflared tunnel --no-autoupdate --protocol http2 --grace-period 30s --metrics 127.0.0.1:20299 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+              echo $! > /tmp/cf_router/cloudflared.pid
+            fi
+            # Built images carried over from the old runner
+            ho restore-engine || echo "[WARN] Built images could not be loaded"
 
             sudo docker network create --attachable coolify >/dev/null 2>&1 || true
 
@@ -1073,7 +1995,7 @@ jobs:
             fi
             for base_dir in /data/coolify/databases /data/coolify/services /data/coolify/applications; do
               sudo test -d "$base_dir" || continue
-              for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
+              for cfile in $(sudo find "$base_dir" -maxdepth 3 \( -name "docker-compose.yml" -o -name "docker-compose.yaml" \) 2>/dev/null); do
                 cdir=$(dirname "$cfile")
                 (sudo bash -c 'cd "$1" && docker compose pull -q' _ "$cdir" >/dev/null 2>&1 || true) &
                 PULL_PIDS+=($!)
@@ -1125,7 +2047,7 @@ jobs:
             fi
             for base_dir in /data/coolify/databases /data/coolify/services /data/coolify/applications; do
               sudo test -d "$base_dir" || continue
-              for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
+              for cfile in $(sudo find "$base_dir" -maxdepth 3 \( -name "docker-compose.yml" -o -name "docker-compose.yaml" \) 2>/dev/null); do
                 cdir=$(dirname "$cfile")
                 stack_name=$(basename "$cdir")
                 (
@@ -1189,7 +2111,7 @@ jobs:
             sudo docker run -d --name cf-auto-proxy --restart unless-stopped --network host \
               -v /tmp/cf_router/nginx.conf:/etc/nginx/nginx.conf:ro \
               nginx:alpine >/dev/null
-            nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 --grace-period 30s --metrics 127.0.0.1:20299 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
             echo $! > /tmp/cf_router/cloudflared.pid
             if [ "$COOLIFY_VER" = "latest" ]; then
               curl -fsSL https://cdn.coollabs.io/coolify/install.sh | sudo bash
@@ -1226,6 +2148,11 @@ jobs:
           IN_DOM: ${{ inputs.domain }}
           IN_SUB: ${{ inputs.panel_subdomain }}
         run: |
+          ho() { sudo -E python3 /tmp/handoff.py "$@"; }
+          if { [ -z "$ROOT_DOMAIN" ] || [ "$ROOT_DOMAIN" = "auto" ]; } && [ -f /tmp/cf_router/pending.json ]; then
+            P_HOST=$(python3 -c 'import json; print(json.load(open("/tmp/cf_router/pending.json"))["url"].split("//")[-1].split("/")[0])')
+            case "$P_HOST" in *.trycloudflare.com) ;; *) ROOT_DOMAIN="${P_HOST#*.}" ;; esac
+          fi
           if [ -z "$ROOT_DOMAIN" ] || [ "$ROOT_DOMAIN" = "auto" ]; then
             echo "[AUTO-DOMAIN] Detecting domain from Cloudflare Tunnel..."
             cat << 'DOMEOF' > /tmp/cf_router/detect_dom.py
@@ -1264,6 +2191,7 @@ jobs:
             sed -i "s/${PANEL_SUB}\.auto;/${PANEL_SUB}.${ROOT_DOMAIN};/g" /tmp/cf_router/nginx.conf
             sudo docker exec cf-auto-proxy nginx -s reload >/dev/null 2>&1 || true
           fi
+          [ "$ROOT_DOMAIN" = "auto" ] || export IN_DOM="$ROOT_DOMAIN"
           PANEL_URL="https://${PANEL_SUB}.${ROOT_DOMAIN}"
           echo "=========================================================="
           echo " COOLIFY PANEL : ${PANEL_URL}"
@@ -1299,7 +2227,7 @@ jobs:
           /tmp/notify.sh "Online: ${PANEL_URL}" &
 
           start_tunnel() {
-            nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 --grace-period 30s --metrics 127.0.0.1:20299 run --token "$CF_TUNNEL_TOKEN" > /tmp/cf_router/cloudflared.log 2>&1 &
             echo $! > /tmp/cf_router/cloudflared.pid
           }
 
@@ -1321,6 +2249,118 @@ jobs:
               fi
             done
             return 1
+          }
+
+
+          # ---- Zero-drop handoff (old runner side) ----
+          stop_handoff() {
+            # Restore plain nginx routes first, then stop the gate they depended on
+            sudo rm -f /tmp/cf_router/p2p_active /tmp/cf_router/last_hash
+            sync_app_routes || true
+            sleep 2
+            sudo pkill -f '/tmp/handoff.py server' 2>/dev/null || true
+            [ -f /tmp/cf_router/p2p_tunnel.pid ] && kill "$(cat /tmp/cf_router/p2p_tunnel.pid)" 2>/dev/null || true
+            sudo rm -rf /tmp/cf_router/handoff_snapshot.tar.zst /tmp/cf_router/final /tmp/cf_router/final.tar \
+              /tmp/cf_router/p2p_fail /tmp/cf_router/p2p_draining /tmp/cf_router/p2p_tunnel.pid
+          }
+
+          control_ok() {
+            local n
+            for n in $(seq 1 "$2"); do
+              [ "$(curl -fsS --max-time 5 -H "X-Handoff-Token: ${P2P_KEY}" "$1/_p2p_handoff_${P2P_TOK}/health" 2>/dev/null)" = "handoff-ok" ] && return 0
+              sleep 2
+            done
+            return 1
+          }
+
+          begin_handoff() {
+            local P2P_SNAP="/tmp/cf_router/handoff_snapshot.tar.zst" P2P_TOK P2P_KEY P2P_URL="" CORE_P2P hk rc
+            echo "[24/7-RENEW] Preparing handoff; this runner keeps serving until the next one is fully up..."
+            touch /tmp/cf_router/p2p_active
+            exec 8>/tmp/cf_router/backup.lock
+            flock -w 180 8 || true
+            sudo rm -f "$P2P_SNAP"
+            if ! ho prepare; then exec 8>&-; return 1; fi
+            sudo rm -rf /data/coolify/_live_dumps /data/coolify/_container_diffs
+            sudo mkdir -p /data/coolify/_live_dumps
+            if sudo docker ps -q --filter "name=^/coolify-db$" | grep -q .; then
+              CDB_USER=$(sudo grep '^DB_USERNAME=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
+              CDB_PASS=$(sudo grep '^DB_PASSWORD=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "")
+              CDB_NAME=$(sudo grep '^DB_DATABASE=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
+              LIVE_UCNT=$(sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db psql -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" -tAc "SELECT count(*) FROM users;" 2>/dev/null | tr -d " \r\n" || echo "0")
+              BASE_OK=0
+              if sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db sh -c "command -v pg_basebackup >/dev/null 2>&1" 2>/dev/null; then
+                echo "[P2P-HANDOFF] Trying zero-downtime hot clone (pg_basebackup) on coolify-db..."
+                if timeout 90 sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db pg_basebackup -U "${CDB_USER:-coolify}" -D - -F t -X fetch -c fast >/tmp/_coolify_base.tar 2>/dev/null && [ -s /tmp/_coolify_base.tar ]; then
+                  sudo mv /tmp/_coolify_base.tar /data/coolify/_live_dumps/coolify-db.base.tar
+                  echo "[P2P-HANDOFF] Hot clone OK! coolify-db.base.tar ($(sudo stat -c%s /data/coolify/_live_dumps/coolify-db.base.tar) bytes, users=${LIVE_UCNT})"
+                  BASE_OK=1
+                else
+                  rm -f /tmp/_coolify_base.tar
+                fi
+              fi
+              DUMP_OK=0
+              for _try in 1 2 3; do
+                sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db psql -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" -c "CHECKPOINT;" >/dev/null 2>&1 || true
+                sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db pg_dump -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" --clean --if-exists --no-owner --no-acl 2>/dev/null | sudo tee /data/coolify/_live_dumps/coolify-db.sql >/dev/null || true
+                if sudo test -s /data/coolify/_live_dumps/coolify-db.sql; then
+                  if [ "${LIVE_UCNT:-0}" -ge 1 ] 2>/dev/null; then
+                    if sudo grep -qE "COPY public\.users|INSERT INTO public\.users" /data/coolify/_live_dumps/coolify-db.sql 2>/dev/null; then
+                      DUMP_OK=1; break
+                    fi
+                  else
+                    DUMP_OK=1; break
+                  fi
+                fi
+                echo "[P2P-HANDOFF][RETRY ${_try}/3] coolify-db dump incomplete — retrying (zero downtime)..."
+                sleep 2
+              done
+              if [ "$DUMP_OK" = "1" ]; then
+                echo "[P2P-HANDOFF] coolify-db verified dump OK ($(sudo stat -c%s /data/coolify/_live_dumps/coolify-db.sql) bytes, users=${LIVE_UCNT})"
+              elif [ "$BASE_OK" = "0" ]; then
+                echo "[P2P-HANDOFF][WARN] coolify-db dump could not be verified (users=${LIVE_UCNT})"
+              fi
+            fi
+            CORE_P2P="/data/coolify"
+            sudo test -f /root/.ssh/authorized_keys && CORE_P2P="$CORE_P2P /root/.ssh/authorized_keys"
+            for hk in /etc/ssh/ssh_host_*; do sudo test -f "$hk" && CORE_P2P="$CORE_P2P $hk"; done
+            echo "[P2P-HANDOFF] Creating snapshot for direct transfer..."
+            rc=0
+            sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
+              --exclude='*.log' --exclude='*.log.*' --exclude='*/wp-content/cache/*' \
+              --exclude='*/.cache/*' --exclude='*/tmp/*' --exclude='*/node_modules/.cache/*' --exclude='/data/coolify/backups/*' \
+              --anchored --exclude-from=/tmp/cf_router/db_excludes.txt \
+              -cpf "$P2P_SNAP" $CORE_P2P /var/lib/docker/volumes 2>/tmp/cf_router/p2p_tar.log || rc=$?
+            sudo rm -rf /data/coolify/_handoff /data/coolify/_live_dumps
+            exec 8>&-
+            # tar exit 1 = "file changed while reading": normal on a live server, and the final sync covers it
+            if [ "$rc" -gt 1 ] || ! sudo test -s "$P2P_SNAP"; then
+              echo "[P2P-HANDOFF][ERROR] Snapshot failed (tar rc=$rc)"; tail -n 5 /tmp/cf_router/p2p_tar.log; return 1
+            fi
+
+            P2P_TOK="v2-$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+            P2P_KEY=$(python3 /tmp/handoff.py key "$P2P_TOK")
+            echo "::add-mask::$P2P_KEY"
+            sudo -E python3 /tmp/handoff.py server "$P2P_TOK" "$P2P_SNAP" "$((START_EPOCH + TOTAL_SECONDS))" 8>&- &
+            control_ok http://127.0.0.1:9991 10 || return 1
+
+            # Separate control tunnel: reaches THIS runner even while both runners share the main tunnel
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:9991 >/tmp/cf_router/p2p_tunnel.log 2>&1 8>&- &
+            echo $! > /tmp/cf_router/p2p_tunnel.pid
+            for _ in $(seq 1 20); do
+              P2P_URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf_router/p2p_tunnel.log 2>/dev/null | grep -v '//api\.' | head -n1 || true)
+              [ -n "$P2P_URL" ] && break
+              sleep 1
+            done
+            if [ -n "$P2P_URL" ]; then sleep 5; fi
+            if [ -z "$P2P_URL" ] || ! control_ok "$P2P_URL" 15; then
+              echo "[P2P-HANDOFF] Control tunnel unavailable; using the main tunnel instead."
+              P2P_URL="https://p2p-handoff.${ROOT_DOMAIN}"
+              control_ok "$P2P_URL" 10 || return 1
+            fi
+            dispatch_next_session "$P2P_URL" "$P2P_TOK" || return 1
+            echo "[24/7-RENEW] Next runner triggered. Waiting until all of its apps are up..."
+            /tmp/notify.sh "Handoff started: ${PANEL_URL} (old runner still serving)" &
           }
 
           cat << 'BKEOF' > /tmp/run_backup.sh
@@ -1736,12 +2776,40 @@ jobs:
             ) &
           fi
 
+          # ---- Zero-drop handoff (new runner side): nothing public happens until every app is ready ----
+          if [ -f /tmp/cf_router/pending.json ]; then
+            echo "[HANDOFF] Verifying every app before taking traffic..."
+            while [ -f /tmp/cf_router/pending.json ]; do
+              sync_app_routes || true
+              auto_patch_wordpress || true
+              rc=0; ho check || rc=$?
+              if [ "$rc" = "0" ]; then break; fi
+              if [ "$rc" = "3" ]; then exit 1; fi
+              sleep 3
+            done
+            if [ -f /tmp/cf_router/pending.json ]; then
+              ho final || exit 1
+              sync_app_routes || true
+              auto_patch_wordpress || true
+              ho golive || exit 1
+            fi
+            start_tunnel
+            ho ack || exit 1
+            /tmp/notify.sh "Handoff complete: ${PANEL_URL} is now on the new runner" &
+          fi
+
           DURATION="$DURATION_INPUT"
           if ! [[ "$DURATION" =~ ^[0-9]+$ ]] || [ "$DURATION" -gt 350 ]; then
             DURATION=350
           fi
           TOTAL_SECONDS=$((DURATION * 60))
           START_EPOCH=$(date +%s)
+          # Setup time counts against GitHub's 360-minute limit: always finish by minute 350 of the job
+          MAX_LEFT=$((21000 - (START_EPOCH - $(cat /tmp/cf_router/job_start 2>/dev/null || echo "$START_EPOCH"))))
+          if [ "$TOTAL_SECONDS" -gt "$MAX_LEFT" ]; then TOTAL_SECONDS="$MAX_LEFT"; fi
+          HANDOFF_LEAD=1500
+          if [ "$HANDOFF_LEAD" -gt $((TOTAL_SECONDS / 2)) ]; then HANDOFF_LEAD=$((TOTAL_SECONDS / 2)); fi
+          HANDOFF_TRIES=0
           ELAPSED=0
           NEXT_HEAL_EPOCH=$((START_EPOCH + 30))
           NEXT_30M_EPOCH=$((START_EPOCH + 1800))
@@ -1757,7 +2825,7 @@ jobs:
             ELAPSED=$((NOW_EPOCH - START_EPOCH))
 
             CF_PID=$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null || true)
-            if [ -z "$CF_PID" ] || ! kill -0 "$CF_PID" 2>/dev/null; then
+            if [ ! -f /tmp/cf_router/p2p_draining ] && { [ -z "$CF_PID" ] || ! kill -0 "$CF_PID" 2>/dev/null; }; then
               echo "[WARN] cloudflared exited; restarting..."
               start_tunnel
             fi
@@ -1791,7 +2859,7 @@ jobs:
               fi
 
               # Layer 3: Crashed & unhealthy containers
-              for cname in $(sudo docker ps -a --filter "status=exited" --filter "status=dead" --format '{{.Names}}|{{.Status}}' 2>/dev/null | grep -vE 'Exited \(0\)' | cut -d'|' -f1); do
+              for cname in $(sudo docker ps -a --filter "status=exited" --filter "status=dead" --format '{{.Names}}|{{.Status}}|{{.Label "com.docker.swarm.task.id"}}' 2>/dev/null | grep -E '[|]$' | grep -vE 'Exited \(0\)' | cut -d'|' -f1); do
                 [ -z "$cname" ] && continue
                 echo "[SELF-HEAL] Restarting crashed container: $cname"
                 sudo docker restart "$cname" >/dev/null 2>&1 || true
@@ -1819,7 +2887,7 @@ jobs:
                       echo "[SELF-HEAL] App https://${pub} returned HTTP ${hcode} — bringing stacks up..."
                       for base_dir in /data/coolify/databases /data/coolify/services /data/coolify/applications; do
                         sudo test -d "$base_dir" || continue
-                        for cfile in $(sudo find "$base_dir" -maxdepth 3 -name "docker-compose.yml" 2>/dev/null); do
+                        for cfile in $(sudo find "$base_dir" -maxdepth 3 \( -name "docker-compose.yml" -o -name "docker-compose.yaml" \) 2>/dev/null); do
                           cdir=$(dirname "$cfile")
                           sname=$(basename "$cdir")
                           sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$sname" >/dev/null 2>&1 || true
@@ -1834,195 +2902,29 @@ jobs:
               fi
             fi
 
-            if [ "$AUTO_RENEW" = "true" ] && [ "$TOTAL_SECONDS" -ge 300 ] && [ "$ELAPSED" -ge $((TOTAL_SECONDS - 300)) ] && [ ! -f /tmp/cf_router/renew_dispatched ]; then
-              touch /tmp/cf_router/renew_dispatched
-              echo "[24/7-RENEW] Starting direct P2P runner-to-runner handoff (5m before shutdown)..."
-              P2P_READY=0
-              P2P_TOK=""
-              if [ "$ENABLE_SYNC" = "true" ] && [ -n "${PANEL_URL:-}" ] && [ -f /tmp/cf_router/nginx.conf ]; then
-                P2P_TOK=$(python3 -c "import secrets; print(secrets.token_hex(24))")
-                P2P_SNAP="/tmp/cf_router/handoff_snapshot.tar.zst"
-                rm -f "$P2P_SNAP" /tmp/cf_router/p2p_ack
-                sync
-                echo "[P2P-HANDOFF] Dumping live databases (coolify-db + all app DBs) for exact A-to-Z transfer..."
-                sudo rm -rf /data/coolify/_live_dumps /data/coolify/_container_diffs
-                sudo mkdir -p /data/coolify/_live_dumps /data/coolify/_container_diffs
-                if sudo docker ps -q --filter "name=^/coolify-db$" | grep -q .; then
-                  CDB_USER=$(sudo grep '^DB_USERNAME=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
-                  CDB_PASS=$(sudo grep '^DB_PASSWORD=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "")
-                  CDB_NAME=$(sudo grep '^DB_DATABASE=' /data/coolify/source/.env 2>/dev/null | head -n1 | cut -d= -f2- || echo "coolify")
-                  LIVE_UCNT=$(sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db psql -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" -tAc "SELECT count(*) FROM users;" 2>/dev/null | tr -d " \r\n" || echo "0")
-                  BASE_OK=0
-                  if sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db sh -c "command -v pg_basebackup >/dev/null 2>&1" 2>/dev/null; then
-                    echo "[P2P-HANDOFF] Trying zero-downtime hot clone (pg_basebackup) on coolify-db..."
-                    if timeout 90 sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db pg_basebackup -U "${CDB_USER:-coolify}" -D - -F t -X fetch -c fast >/tmp/_coolify_base.tar 2>/dev/null && [ -s /tmp/_coolify_base.tar ]; then
-                      sudo mv /tmp/_coolify_base.tar /data/coolify/_live_dumps/coolify-db.base.tar
-                      echo "[P2P-HANDOFF] Hot clone OK! coolify-db.base.tar ($(sudo stat -c%s /data/coolify/_live_dumps/coolify-db.base.tar) bytes, users=${LIVE_UCNT})"
-                      BASE_OK=1
-                    else
-                      rm -f /tmp/_coolify_base.tar
-                    fi
-                  fi
-                  DUMP_OK=0
-                  for _try in 1 2 3; do
-                    sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db psql -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" -c "CHECKPOINT;" >/dev/null 2>&1 || true
-                    sudo docker exec -e PGPASSWORD="$CDB_PASS" coolify-db pg_dump -U "${CDB_USER:-coolify}" -d "${CDB_NAME:-coolify}" --clean --if-exists --no-owner --no-acl 2>/dev/null | sudo tee /data/coolify/_live_dumps/coolify-db.sql >/dev/null || true
-                    if sudo test -s /data/coolify/_live_dumps/coolify-db.sql; then
-                      if [ "${LIVE_UCNT:-0}" -ge 1 ] 2>/dev/null; then
-                        if sudo grep -qE "COPY public\.users|INSERT INTO public\.users" /data/coolify/_live_dumps/coolify-db.sql 2>/dev/null; then
-                          DUMP_OK=1; break
-                        fi
-                      else
-                        DUMP_OK=1; break
-                      fi
-                    fi
-                    echo "[P2P-HANDOFF][RETRY ${_try}/3] coolify-db dump incomplete — retrying (zero downtime)..."
-                    sleep 2
-                  done
-                  if [ "$DUMP_OK" = "1" ]; then
-                    echo "[P2P-HANDOFF] coolify-db verified dump OK ($(sudo stat -c%s /data/coolify/_live_dumps/coolify-db.sql) bytes, users=${LIVE_UCNT})"
-                  elif [ "$BASE_OK" = "0" ]; then
-                    echo "[P2P-HANDOFF][WARN] coolify-db dump could not be verified (users=${LIVE_UCNT})"
-                  fi
-                fi
-                DUMP_PIDS=()
-                for cid in $(sudo docker ps -q 2>/dev/null); do
-                  cname=$(sudo docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's|^/||' || true)
-                  case "$cname" in ""|dokploy*|coolify*|cf-auto-proxy) continue ;; esac
-                  (
-                    if sudo docker exec "$cid" sh -c 'command -v mariadb-dump >/dev/null 2>&1 || command -v mysqldump >/dev/null 2>&1' 2>/dev/null; then
-                      root_pw=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep -E '^(MYSQL|MARIADB)_ROOT_PASSWORD=' | head -n1 | cut -d= -f2- || true)
-                      [ -n "$root_pw" ] && timeout 45 sudo docker exec "$cid" sh -c "MYSQL_PWD='$root_pw' mariadb-dump -uroot --all-databases --single-transaction --quick 2>/dev/null || MYSQL_PWD='$root_pw' mysqldump -uroot --all-databases --single-transaction --quick" 2>/dev/null | sudo tee "/data/coolify/_live_dumps/${cname}.sql" >/dev/null || true
-                    elif sudo docker exec "$cid" sh -c 'command -v pg_dumpall >/dev/null 2>&1' 2>/dev/null; then
-                      pg_user=$(sudo docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep '^POSTGRES_USER=' | head -n1 | cut -d= -f2- || true)
-                      sudo docker exec "$cid" psql -U "${pg_user:-postgres}" -c "CHECKPOINT;" >/dev/null 2>&1 || true
-                      timeout 45 sudo docker exec "$cid" pg_dumpall -U "${pg_user:-postgres}" --clean --if-exists 2>/dev/null | sudo tee "/data/coolify/_live_dumps/${cname}.sql" >/dev/null || true
-                    elif sudo docker exec "$cid" sh -c 'command -v redis-cli >/dev/null 2>&1' 2>/dev/null; then
-                      timeout 15 sudo docker exec "$cid" redis-cli BGSAVE >/dev/null 2>&1 || true
-                    fi
-                  ) &
-                  DUMP_PIDS+=($!)
-                done
-                [ "${#DUMP_PIDS[@]}" -gt 0 ] && wait "${DUMP_PIDS[@]}"
-                CORE_P2P="/data/coolify"
-                sudo test -f /root/.ssh/authorized_keys && CORE_P2P="$CORE_P2P /root/.ssh/authorized_keys"
-                for hk in /etc/ssh/ssh_host_*; do sudo test -f "$hk" && CORE_P2P="$CORE_P2P $hk"; done
-                echo "[P2P-HANDOFF] Creating local snapshot for direct transfer..."
-                if sudo tar -I "zstd -T0 -3" --warning=no-file-changed --ignore-failed-read \
-                  --exclude='*.log' --exclude='*.log.*' --exclude='*/wp-content/cache/*' \
-                  --exclude='*/.cache/*' --exclude='*/tmp/*' --exclude='*/node_modules/.cache/*' --exclude='/data/coolify/backups/*' \
-                  -cpf "$P2P_SNAP" $CORE_P2P /var/lib/docker/volumes 2>/dev/null && [ -s "$P2P_SNAP" ]; then
-                  cat << 'P2PEOF' > /tmp/cf_router/p2p_server.py
-          import http.server, os, sys
-
-          PORT = 9991
-          TOKEN = sys.argv[1]
-          SNAP_PATH = sys.argv[2]
-          ACK_FILE = "/tmp/cf_router/p2p_ack"
-          BASE = f"/_p2p_handoff_{TOKEN}"
-
-          class Handler(http.server.BaseHTTPRequestHandler):
-              def _auth(self):
-                  return self.headers.get("X-Handoff-Token", "") == TOKEN
-              def log_message(self, fmt, *args):
-                  pass
-              def do_GET(self):
-                  if not self._auth():
-                      self.send_response(403); self.end_headers(); return
-                  if self.path == f"{BASE}/health":
-                      self.send_response(200); self.end_headers(); self.wfile.write(b"ok"); return
-                  if self.path == f"{BASE}/snapshot.tar.zst" and os.path.exists(SNAP_PATH):
-                      sz = os.path.getsize(SNAP_PATH)
-                      self.send_response(200)
-                      self.send_header("Content-Type", "application/zstd")
-                      self.send_header("Content-Length", str(sz))
-                      self.end_headers()
-                      with open(SNAP_PATH, "rb") as f:
-                          while True:
-                              buf = f.read(4 * 1024 * 1024)
-                              if not buf:
-                                  break
-                              self.wfile.write(buf)
-                      return
-                  self.send_response(404); self.end_headers()
-              def do_POST(self):
-                  if not self._auth():
-                      self.send_response(403); self.end_headers(); return
-                  if self.path == f"{BASE}/ack":
-                      with open(ACK_FILE, "w") as af:
-                          af.write("ok")
-                      self.send_response(200); self.end_headers(); self.wfile.write(b"acked"); return
-                  self.send_response(404); self.end_headers()
-
-          http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
-          P2PEOF
-                  python3 /tmp/cf_router/p2p_server.py "$P2P_TOK" "$P2P_SNAP" >/dev/null 2>&1 &
-                  echo $! > /tmp/cf_router/p2p_server.pid
-                  touch /tmp/cf_router/p2p_active
-                  python3 - "$P2P_TOK" << 'NGXEOF'
-          import sys
-          tok = sys.argv[1]
-          path = "/tmp/cf_router/nginx.conf"
-          txt = open(path, "r", encoding="utf-8").read()
-          lines = [
-              "",
-              f"              location = /_p2p_handoff_{tok}/health {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; }}",
-              f"              location = /_p2p_handoff_{tok}/snapshot.tar.zst {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; proxy_buffering off; proxy_read_timeout 900s; }}",
-              f"              location = /_p2p_handoff_{tok}/ack {{ proxy_pass http://127.0.0.1:9991; proxy_http_version 1.1; }}",
-              "",
-          ]
-          marker = "location / {"
-          if marker in txt:
-              txt = txt.replace(marker, "\n".join(lines) + "              " + marker, 1)
-              open(path, "w", encoding="utf-8").write(txt)
-          NGXEOF
-                  if sudo docker exec cf-auto-proxy nginx -t >/dev/null 2>&1; then
-                    sudo docker exec cf-auto-proxy nginx -s reload >/dev/null 2>&1 || true
-                    P2P_READY=1
-                    echo "[P2P-HANDOFF] Local transfer server live on temporary tokenized path."
-                  else
-                    echo "[P2P-HANDOFF][WARN] Nginx reload failed — will use GitHub Releases safety fallback."
-                  fi
-                fi
-              fi
-              if [ "$P2P_READY" = "1" ] && dispatch_next_session "$PANEL_URL" "$P2P_TOK"; then
-                touch /tmp/cf_router/renew_ok
-                echo "[24/7-RENEW] Next session triggered with DIRECT P2P handoff! Waiting for transfer ACK..."
-                /tmp/notify.sh "Direct P2P Handoff Started (24/7): ${PANEL_URL}" &
-                for _ in $(seq 1 120); do
-                  if [ -f /tmp/cf_router/p2p_ack ]; then
-                    echo "[P2P-HANDOFF] ACK received from new runner! Transfer complete."
-                    [ -f /tmp/cf_router/p2p_server.pid ] && kill "$(cat /tmp/cf_router/p2p_server.pid)" 2>/dev/null || true
-                    sudo rm -f /tmp/cf_router/handoff_snapshot.tar.zst /tmp/cf_router/p2p_active
-                    echo "[24/7-RENEW] Stopping old cloudflared and exiting cleanly..."
-                    CF_PID=$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null || true)
-                    [ -n "$CF_PID" ] && kill "$CF_PID" 2>/dev/null || true
-                    sudo pkill -f cloudflared 2>/dev/null || true
-                    /tmp/notify.sh "Handoff Complete (Old Runner Stopped): ${PANEL_URL}" &
-                    break 2
-                  fi
-                  sleep 2
-                done
-                [ -f /tmp/cf_router/p2p_server.pid ] && kill "$(cat /tmp/cf_router/p2p_server.pid)" 2>/dev/null || true
-                sudo rm -f /tmp/cf_router/handoff_snapshot.tar.zst /tmp/cf_router/p2p_active
+            if [ -f /tmp/cf_router/p2p_ack ]; then
+              touch /tmp/cf_router/renew_ok
+              echo "[24/7-RENEW] New runner is live with every app up. Old runner exits now."
+              break
+            elif [ -f /tmp/cf_router/p2p_fail ]; then
+              echo "[24/7-RENEW] Handoff attempt ${HANDOFF_TRIES} did not finish; this runner keeps serving."
+              stop_handoff
+            elif [ "$AUTO_RENEW" = "true" ] && [ "$ENABLE_SYNC" = "true" ] && [ "$TOTAL_SECONDS" -ge 300 ] \
+              && [ ! -f /tmp/cf_router/p2p_active ] && [ "$HANDOFF_TRIES" -lt 3 ] \
+              && [ "$ELAPSED" -ge $((TOTAL_SECONDS - HANDOFF_LEAD)) ] \
+              && { [ "$HANDOFF_TRIES" = "0" ] || [ $((TOTAL_SECONDS - ELAPSED)) -ge 600 ]; }; then
+              if [ $((TOTAL_SECONDS - ELAPSED)) -gt $((HANDOFF_LEAD * 4 / 5)) ] && ho busy; then
+                echo "[24/7-RENEW] A deployment is running in the panel; waiting for it before the snapshot..."
               else
-                [ -f /tmp/cf_router/p2p_server.pid ] && kill "$(cat /tmp/cf_router/p2p_server.pid)" 2>/dev/null || true
-                sudo rm -f /tmp/cf_router/handoff_snapshot.tar.zst /tmp/cf_router/p2p_active
-                echo "[P2P-HANDOFF] Falling back to GitHub Releases safety backup before dispatch..."
-                if [ "$ENABLE_SYNC" = "true" ] && [ -n "${GH_TOKEN:-}" ] && [ -n "${GH_REPO:-}" ]; then
-                  /tmp/run_backup.sh "pre-renew" || true
-                fi
-                if dispatch_next_session; then
-                  touch /tmp/cf_router/renew_ok
-                  echo "[24/7-RENEW] Next session triggered (GitHub Releases safety fallback)!"
-                  /tmp/notify.sh "Rolling Handoff Started (Safety Fallback): ${PANEL_URL}" &
-                else
-                  echo "[WARN] Rolling auto-renew dispatch failed; will retry on shutdown."
+                HANDOFF_TRIES=$((HANDOFF_TRIES + 1))
+                if ! begin_handoff; then
+                  echo "[24/7-RENEW][WARN] Could not start the handoff; this runner keeps serving."
+                  stop_handoff
                 fi
               fi
             fi
 
-            if [ "$ENABLE_SYNC" = "true" ] && [ ! -f /tmp/cf_router/renew_ok ]; then
+            if [ "$ENABLE_SYNC" = "true" ] && [ ! -f /tmp/cf_router/p2p_active ]; then
               cur_struct=$(get_struct_hash)
               if [ -f /tmp/cf_router/last_struct_hash ] && [ "$cur_struct" != "$(cat /tmp/cf_router/last_struct_hash)" ]; then
                 echo "$cur_struct" > /tmp/cf_router/last_struct_hash
@@ -2047,10 +2949,14 @@ jobs:
               fi
             fi
           done
-          if [ -f /tmp/cf_router/renew_ok ]; then
-            echo "[24/7-RENEW] Handing off Cloudflare Tunnel to new session..."
-            CF_PID=$(cat /tmp/cf_router/cloudflared.pid 2>/dev/null || true)
-            [ -n "$CF_PID" ] && kill "$CF_PID" 2>/dev/null || true
+          if [ -f /tmp/cf_router/p2p_active ] && [ ! -f /tmp/cf_router/renew_ok ]; then
+            # Out of time mid-handoff: a committed switch is finished, anything earlier is cancelled
+            curl -fsS --max-time 5 http://127.0.0.1:9992/abort >/dev/null 2>&1 || true
+            for _ in $(seq 1 130); do
+              if [ -f /tmp/cf_router/p2p_ack ]; then touch /tmp/cf_router/renew_ok; break; fi
+              if [ -f /tmp/cf_router/p2p_fail ]; then break; fi
+              sleep 1
+            done
           fi
           echo "Requested duration (${DURATION}m) reached. Shutting down."
 
@@ -2062,6 +2968,7 @@ jobs:
           JOB_STATUS: ${{ job.status }}
           GH_TOKEN: ${{ secrets.BACKUP_GH_TOKEN }}
           GH_REPO: ${{ secrets.BACKUP_REPO }}
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
           ACTIONS_TOKEN: ${{ github.token }}
           TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -2072,6 +2979,14 @@ jobs:
           IN_DOM: ${{ inputs.domain }}
           IN_SUB: ${{ inputs.panel_subdomain }}
         run: |
+          if [ -f /tmp/cf_router/standdown ]; then
+            echo "[HANDOFF] The old runner is still in charge; nothing to do here."
+            exit 0
+          fi
+          if [ -f /tmp/cf_router/pending.json ] && sudo -E python3 /tmp/handoff.py give-up; then
+            echo "[HANDOFF] Told the old runner to keep serving; it will retry."
+            exit 0
+          fi
           if [ -f /tmp/cf_router/renew_ok ] && [ "$JOB_STATUS" != "cancelled" ]; then
             echo "[24/7-RENEW] Rolling overlap already synced & handed off — exiting cleanly."
             exit 0
