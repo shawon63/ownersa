@@ -1,4 +1,4 @@
-name: Dokploy
+name: Self-Hosted Dokploy (Full-Engine Snapshot + Cloudflare Auto-Router + Realtime Sync)
 
 on:
   workflow_dispatch:
@@ -2136,31 +2136,49 @@ jobs:
                     echo "$fc" > "$fcount_file"
                     if [ "$fc" -ge 2 ]; then
                       echo "0" > "$fcount_file"
-                      echo "[SELF-HEAL] App https://${pub} returned HTTP ${hcode} (traefik_404=${is_traefik_404}) — refreshing Traefik & compose stack..."
-                      sudo docker restart dokploy-traefik >/dev/null 2>&1 || true
-                      sleep 3
-                      if sudo test -d /etc/dokploy/compose; then
-                        for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
-                          cdir=$(dirname "$cfile")
-                          pname=$(basename "$(dirname "$cdir")")
-                          if [ "$is_traefik_404" = "1" ] && grep -q "$orig" "$cfile" 2>/dev/null; then
-                            sudo bash -c 'cd "$1" && docker compose -p "$2" up -d --force-recreate' _ "$cdir" "$pname" >/dev/null 2>&1 || true
-                          else
-                            sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$pname" >/dev/null 2>&1 || true
-                          fi
-                        done
+                      _heal_ts_f="/tmp/cf_router/app_heal_ts_${pub}"
+                      _heal_cnt_f="/tmp/cf_router/app_heal_cnt_${pub}"
+                      _last_h=$(cat "$_heal_ts_f" 2>/dev/null || echo 0)
+                      _h_cnt=$(cat "$_heal_cnt_f" 2>/dev/null || echo 0)
+                      if [ $((NOW_EPOCH - _last_h)) -lt 300 ] || [ "$_h_cnt" -ge 3 ]; then
+                        continue
                       fi
-                      rm -f /tmp/cf_router/last_hash
-                      /tmp/notify.sh "[SELF-HEAL] App https://${pub} was down (${hcode}) — refreshed Traefik & restarted" &
+                      echo "$NOW_EPOCH" > "$_heal_ts_f"
+                      echo $((_h_cnt + 1)) > "$_heal_cnt_f"
+                      if [ "$is_traefik_404" = "1" ]; then
+                        echo "[SELF-HEAL] App https://${pub} returned Traefik 404 — refreshing Traefik & compose stack (try $((_h_cnt + 1))/3)..."
+                        sudo docker restart dokploy-traefik >/dev/null 2>&1 || true
+                        sleep 3
+                        if sudo test -d /etc/dokploy/compose; then
+                          for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
+                            cdir=$(dirname "$cfile")
+                            pname=$(basename "$(dirname "$cdir")")
+                            if grep -q "$orig" "$cfile" 2>/dev/null; then
+                              sudo bash -c 'cd "$1" && docker compose -p "$2" up -d --force-recreate' _ "$cdir" "$pname" >/dev/null 2>&1 || true
+                            fi
+                          done
+                        fi
+                        rm -f /tmp/cf_router/last_hash
+                        /tmp/notify.sh "[SELF-HEAL] App https://${pub} had Traefik 404 — refreshed Traefik" &
+                      else
+                        echo "[SELF-HEAL] App https://${pub} returned HTTP ${hcode} — ensuring compose stack is running (try $((_h_cnt + 1))/3, not restarting Traefik)..."
+                        if sudo test -d /etc/dokploy/compose; then
+                          for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
+                            cdir=$(dirname "$cfile")
+                            pname=$(basename "$(dirname "$cdir")")
+                            sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$pname" >/dev/null 2>&1 || true
+                          done
+                        fi
+                      fi
                     fi
                   else
-                    rm -f "$fcount_file"
+                    rm -f "$fcount_file" "/tmp/cf_router/app_heal_cnt_${pub}"
                   fi
                 done < /tmp/cf_router/app_map.txt
               fi
             fi
 
-            if [ "$AUTO_RENEW" = "true" ] && [ "$TOTAL_SECONDS" -ge 300 ] && [ "$ELAPSED" -ge $((TOTAL_SECONDS - 300)) ] && [ ! -f /tmp/cf_router/renew_dispatched ]; then
+            if [ "$AUTO_RENEW" = "true" ] && [ "$TOTAL_SECONDS" -ge 600 ] && [ "$ELAPSED" -ge $((TOTAL_SECONDS - 480)) ] && [ ! -f /tmp/cf_router/renew_dispatched ]; then
               touch /tmp/cf_router/renew_dispatched
               echo "[24/7-RENEW] Starting direct P2P runner-to-runner handoff (5m before shutdown)..."
               P2P_READY=0
@@ -2347,7 +2365,7 @@ jobs:
                 echo "[24/7-RENEW] Next session triggered with DIRECT P2P handoff! Waiting for transfer ACK..."
                 /tmp/notify.sh "Direct P2P Handoff Started (24/7): ${PANEL_URL}" &
                 ACK_OK=0
-                for _ in $(seq 1 120); do
+                for _ in $(seq 1 210); do
                   if [ -f /tmp/cf_router/p2p_ack ]; then
                     ACK_OK=1
                     _ov="${OVERLAP_SECONDS:-30}"
@@ -2369,7 +2387,7 @@ jobs:
                 [ -f /tmp/cf_router/p2p_server.pid ] && kill "$(cat /tmp/cf_router/p2p_server.pid)" 2>/dev/null || true
                 sudo rm -f /tmp/cf_router/handoff_snapshot.tar.zst /tmp/cf_router/p2p_active
                 if [ "$ACK_OK" = "0" ]; then
-                  echo "[P2P-HANDOFF][WARN] No ACK received after 240s! Running safety backup to GitHub Releases..."
+                  echo "[P2P-HANDOFF][WARN] No ACK received after 420s! Running safety backup to GitHub Releases..."
                   cat /tmp/cf_router/p2p_server.log 2>/dev/null | tail -n 10 || true
                   if [ "$ENABLE_SYNC" = "true" ] && [ -n "${GH_TOKEN:-}" ] && [ -n "${GH_REPO:-}" ] && [ -x /tmp/run_backup.sh ]; then
                     /tmp/run_backup.sh "p2p-timeout-fallback" || true
