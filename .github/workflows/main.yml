@@ -85,10 +85,16 @@ jobs:
           echo "ADVERTISE_ADDR=$ADVERTISE_ADDR" >> "$GITHUB_ENV"
 
           for port in 80 443 3000; do
-            if sudo ss -tulpn | grep -q ":${port} "; then
-              echo "Port ${port} is currently in use:"
-              sudo ss -tulpn | grep ":${port} "
-              exit 1
+            in_use=$(sudo ss -tulpn | grep ":${port} " | grep -v "outbound-proxy" | grep -v "127\.0\.0\.2:${port}" || true)
+            if [ -n "$in_use" ]; then
+              if [ "$port" = "443" ]; then
+                echo "[WARN] Port 443 is in use (ignored since Cloudflare Tunnel handles HTTPS):"
+                echo "$in_use"
+              else
+                echo "Port ${port} is currently in use:"
+                echo "$in_use"
+                exit 1
+              fi
             fi
           done
 
