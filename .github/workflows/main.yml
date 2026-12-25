@@ -1,4 +1,4 @@
-name: Dokploy
+name: Self-Hosted Dokploy (Full-Engine Snapshot + Cloudflare Auto-Router + Realtime Sync)
 
 on:
   workflow_dispatch:
@@ -1540,10 +1540,108 @@ jobs:
           BKEOF
           chmod +x /tmp/run_backup.sh
 
+          cat << 'TRPYEOF' > /tmp/sync_dokploy_domains.py
+          import json, os, re, subprocess, sys
+
+          def sh(cmd, timeout=15):
+              try:
+                  return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+              except Exception:
+                  return None
+
+          pg_r = sh(["sudo", "docker", "ps", "-q", "--filter", "name=dokploy-postgres"])
+          if not pg_r or not pg_r.stdout.strip():
+              sys.exit(0)
+          pg_cid = pg_r.stdout.strip().splitlines()[0]
+
+          sql = (
+              'SELECT d.host, COALESCE(d.port, 80), COALESCE(d."serviceName", \'\'), '
+              'COALESCE(c."appName", a."appName", \'\') '
+              'FROM domain d '
+              'LEFT JOIN compose c ON d."composeId" = c."composeId" '
+              'LEFT JOIN application a ON d."applicationId" = a."applicationId" '
+              'WHERE d.host IS NOT NULL AND length(trim(d.host)) > 0;'
+          )
+          q = sh(["sudo", "docker", "exec", pg_cid, "psql", "-U", "dokploy", "-d", "dokploy", "-tAF", "|", "-c", sql])
+          if not q or q.returncode != 0 or not q.stdout.strip():
+              sys.exit(0)
+
+          # Map running containers
+          ps = sh(["sudo", "docker", "ps", "--format", "{{.Names}}"])
+          running = [x.strip() for x in (ps.stdout if ps else "").splitlines() if x.strip()]
+          dyn_dir = "/etc/dokploy/traefik/dynamic"
+          os.makedirs(dyn_dir, exist_ok=True)
+
+          for line in q.stdout.splitlines():
+              parts = [x.strip() for x in line.split("|")]
+              if len(parts) < 4:
+                  continue
+              host, port_s, svc_name, app_name = parts[0], parts[1], parts[2], parts[3]
+              if not host or "localhost" in host or host.startswith("127."):
+                  continue
+              port = port_s if port_s.isdigit() else "80"
+
+              # Probe Traefik directly on port 80
+              pr = sh(["curl", "-sS", "--connect-timeout", "2", "--max-time", "4", "-w", "\n%{http_code}", "-H", f"Host: {host}", "http://127.0.0.1:80"])
+              out = pr.stdout if pr else "\n000"
+              body, _, code = out.rpartition("\n")
+              code = code.strip()
+              is_t404 = (code == "404" and "404 page not found" in body)
+              if not is_t404 and code not in ("000", "502"):
+                  continue
+
+              # Find best matching running container
+              cands = []
+              for cname in running:
+                  if cname.startswith(("dokploy", "cf-auto-proxy", "coolify")):
+                      continue
+                  cl = cname.lower()
+                  score = 0
+                  if app_name and app_name.lower() in cl:
+                      score += 10
+                  if svc_name and svc_name.lower() in cl:
+                      score += 5
+                  host_lbl = host.split(".")[0].lower()
+                  if host_lbl and host_lbl in cl:
+                      score += 3
+                  if score > 0:
+                      cands.append((score, cname))
+              if not cands:
+                  continue
+              cands.sort(reverse=True)
+              target_c = cands[0][1]
+
+              # Ensure target container is attached to dokploy-network
+              sh(["sudo", "docker", "network", "connect", "dokploy-network", target_c])
+
+              slug = re.sub(r"[^a-z0-9-]+", "-", host.lower()).strip("-")
+              yml_path = os.path.join(dyn_dir, f"_auto_{slug}.yml")
+              yml = (
+                  "http:\n"
+                  "  routers:\n"
+                  f"    auto-{slug}-r:\n"
+                  f'      rule: "Host(`{host}`)"\n'
+                  "      entryPoints:\n"
+                  "        - web\n"
+                  f"      service: auto-{slug}-s\n"
+                  "  services:\n"
+                  f"    auto-{slug}-s:\n"
+                  "      loadBalancer:\n"
+                  "        servers:\n"
+                  f'          - url: "http://{target_c}:{port}"\n'
+              )
+              if not os.path.exists(yml_path) or open(yml_path, "r", encoding="utf-8").read() != yml:
+                  with open(yml_path, "w", encoding="utf-8") as f:
+                      f.write(yml)
+                  print(f"[AUTO-TRAEFIK-SYNC] Restored route: https://{host} -> http://{target_c}:{port} (was HTTP {code})", flush=True)
+          TRPYEOF
+
           discover_app_hosts() {
             {
               sudo grep -rhoE 'Host\(`[^`]+`\)' /etc/dokploy/traefik/dynamic/ 2>/dev/null || true
               sudo docker ps -q 2>/dev/null | xargs -r sudo docker inspect --format '{{json .Config.Labels}}' 2>/dev/null | grep -oE 'Host\(`[^`]+`\)' || true
+              _pg=$(sudo docker ps -q --filter "name=dokploy-postgres" 2>/dev/null | head -n1 || true)
+              [ -n "$_pg" ] && sudo docker exec "$_pg" psql -U dokploy -d dokploy -tAc "SELECT host FROM domain WHERE host IS NOT NULL;" 2>/dev/null | sed 's/^/Host(`/; s/$/`)/' || true
             } | sed -E 's/Host\(`([^`]+)`\)/\1/' | grep -E '\.' | grep -vE "^(localhost|127\.0\.0\.1|.*\.localhost|${PANEL_SUB}\.${ROOT_DOMAIN})$" | sort -u || true
           }
 
@@ -1781,6 +1879,7 @@ jobs:
               start_tunnel
             fi
 
+            sudo python3 /tmp/sync_dokploy_domains.py || true
             sync_app_routes || true
             auto_patch_wordpress || true
 
