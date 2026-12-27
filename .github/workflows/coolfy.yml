@@ -356,10 +356,36 @@ jobs:
               os.replace(tmp_p, out_p)
               return os.path.getsize(out_p)
 
+          def drop_asset(repo, rel_id, name, token):
+              """Delete a leftover asset by name, using a live list (the cached release has no asset list)."""
+              for page in range(1, 11):
+                  r = api_req("GET", f"https://api.github.com/repos/{repo}/releases/{rel_id}/assets?per_page=100&page={page}", token)
+                  if r.returncode != 0:
+                      return
+                  items = json.loads(r.stdout)
+                  for a in items:
+                      if a["name"] == name:
+                          api_req("DELETE", f"https://api.github.com/repos/{repo}/releases/assets/{a['id']}", token)
+                          print(f"[SYNC-BACKUP] Removed leftover {name} from an interrupted backup", flush=True)
+                          return
+                  if len(items) < 100:
+                      return
+
+          def post_asset(repo, rel_id, bname, token, path):
+              why = ""
+              for attempt in range(4):
+                  up = api_req("POST", f"https://uploads.github.com/repos/{repo}/releases/{rel_id}/assets?name=new_{bname}", token, file_path=path)
+                  if up.returncode == 0:
+                      return up
+                  why = ((up.stdout or "").strip()[:300] + " " + (up.stderr or "").strip()[:200]).strip()
+                  drop_asset(repo, rel_id, f"new_{bname}", token)
+                  time.sleep(2 * (attempt + 1))
+              raise RuntimeError(f"Upload failed for {bname} to {repo}: {why or 'no answer from GitHub'}")
+
           def upload_files_to_tag(base_repo, token, tag_name, files):
               if not files:
                   return
-              rel_cache = {base_repo: get_or_create_release(base_repo, token, tag_name)}
+              rel_cache = {base_repo: get_or_create_release(base_repo, token, tag_name, force_refresh=True)}
               files = sorted(files)
               meta_list = []
               for idx, fp in enumerate(files):
@@ -367,7 +393,7 @@ jobs:
                   desired_repo = shard_repo(base_repo, idx // MAX_PARTS_PER_REPO)
                   actual_repo = ensure_repo(desired_repo, base_repo, token)
                   if actual_repo not in rel_cache:
-                      rel_cache[actual_repo] = get_or_create_release(actual_repo, token, tag_name)
+                      rel_cache[actual_repo] = get_or_create_release(actual_repo, token, tag_name, force_refresh=True)
                   rel = rel_cache[actual_repo]
                   for a in rel.get("assets", []):
                       if a["name"] == f"new_{bname}":
@@ -376,10 +402,7 @@ jobs:
 
               def _up(item):
                   fp, bname, actual_repo, rel_id = item
-                  up_url = f"https://uploads.github.com/repos/{actual_repo}/releases/{rel_id}/assets?name=new_{bname}"
-                  up = api_req("POST", up_url, token, file_path=fp)
-                  if up.returncode != 0:
-                      raise RuntimeError(f"Failed uploading {bname}: {up.stderr}")
+                  up = post_asset(actual_repo, rel_id, bname, token, fp)
                   return {"name": bname, "repo": actual_repo, "size": os.path.getsize(fp), "asset_id": json.loads(up.stdout)["id"]}
 
               with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
@@ -411,10 +434,7 @@ jobs:
 
               def _upload_chunk(chunk_path, bname, actual_repo, rel_id, size_bytes):
                   try:
-                      up_url = f"https://uploads.github.com/repos/{actual_repo}/releases/{rel_id}/assets?name=new_{bname}"
-                      up = api_req("POST", up_url, token, file_path=chunk_path)
-                      if up.returncode != 0:
-                          raise RuntimeError(f"Upload failed for {bname} to {actual_repo}: {up.stderr.strip()}")
+                      up = post_asset(actual_repo, rel_id, bname, token, chunk_path)
                       aid = json.loads(up.stdout)["id"]
                       return {"name": bname, "repo": actual_repo, "size": size_bytes, "asset_id": aid}
                   finally:
@@ -1389,9 +1409,21 @@ jobs:
                           self.end_headers()
                           shutil.copyfileobj(f, self.wfile, 4 << 20)
 
+                  def foreign(self):
+                      rid = self.headers.get("X-Handoff-Run", "")
+                      with old.cv:
+                          if rid and not getattr(old, "owner", ""):
+                              old.owner = rid
+                          return bool(rid) and rid != old.owner
+
+                  def refuse(self):
+                      self.rep(409, dict(old.info(), handoff=1, state="failed", reason="another run already handles this handoff"))
+
                   def do_GET(self):
                       if not self.authed():
                           return self.rep(403)
+                      if self.foreign():
+                          return self.refuse()
                       p = self.path[len(old.base):] if self.path.startswith(old.base) else ""
                       if p == "/health":
                           return self.rep(200, b"handoff-ok", "text/plain")
@@ -1411,6 +1443,8 @@ jobs:
                       self.rfile.read(int(self.headers.get("Content-Length") or 0))
                       if not self.authed():
                           return self.rep(403)
+                      if self.foreign():
+                          return self.refuse()
                       p = self.path[len(old.base):] if self.path.startswith(old.base) else ""
                       if p == "/final":
                           old.start_final()
@@ -1448,6 +1482,7 @@ jobs:
               p = load(PENDING)
               req = urllib.request.Request(f"{p['url']}/_p2p_handoff_{p['token']}{path}", method=method, data=b"" if method == "POST" else None,
                                            headers={"X-Handoff-Token": derive_key(p["token"]), "X-Handoff-Stage": stage[:200].encode("ascii", "replace").decode(),
+                                                    "X-Handoff-Run": os.environ.get("GITHUB_RUN_ID", ""),
                                                     "User-Agent": "curl/8.5.0"})
               try:
                   with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -1462,17 +1497,79 @@ jobs:
               return d if isinstance(d, dict) and d.get("handoff") else None
 
 
-          def newer_run():
-              """True when a later run of this workflow is alive, meaning this one is stale and must not go live."""
-              try:
-                  wf = re.search(r"/([^/@]+)@", os.environ["GITHUB_WORKFLOW_REF"]).group(1)
-                  req = urllib.request.Request(f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/{wf}/runs?per_page=15",
-                                               headers={"Authorization": f"Bearer {os.environ.get('ACTIONS_TOKEN', '')}", "User-Agent": "handoff"})
+          def others():
+              """Other unfinished runs of this workflow as (older, newer), by start time. None when GitHub cannot be asked."""
+              me = int(os.environ["GITHUB_RUN_ID"])
+              base = f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions"
+              wf = re.search(r"/([^/@]+)@", os.environ["GITHUB_WORKFLOW_REF"]).group(1)
+
+              def get(url):
+                  req = urllib.request.Request(url, headers={"Authorization": f"Bearer {os.environ.get('ACTIONS_TOKEN', '')}", "User-Agent": "handoff"})
                   with urllib.request.urlopen(req, timeout=15) as r:
-                      runs = json.loads(r.read())["workflow_runs"]
-                  return any(x["id"] > int(os.environ["GITHUB_RUN_ID"]) and x["status"] != "completed" for x in runs)
-              except Exception as e:
-                  log(f"could not list runs ({e})")
+                      return json.loads(r.read())
+              err = None
+              for n in range(3):
+                  try:
+                      mine = get(f"{base}/runs/{me}")
+                      key = (mine.get("run_started_at") or "", me)
+                      runs = [x for x in get(f"{base}/workflows/{wf}/runs?per_page=50")["workflow_runs"] if x["id"] != me and x["status"] != "completed"]
+                      old = [x["id"] for x in runs if (x.get("run_started_at") or "", x["id"]) < key]
+                      return old, [x["id"] for x in runs if x["id"] not in old]
+                  except Exception as e:
+                      err = e
+                      time.sleep(2 * n + 1)
+              log(f"could not list runs ({err})")
+              return None
+
+
+          def newer_run():
+              o = others()
+              return bool(o and o[1])
+
+
+          def single():
+              """A session started without a handoff may only go on when no earlier session is alive."""
+              end = time.time() + 180
+              while True:
+                  o = others()
+                  if not o or not o[0]:
+                      return 0
+                  if time.time() > end:
+                      log("another session is already running: " + ", ".join(f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{i}" for i in o[0]))
+                      return stand_down("only one session may be live; cancel the other one first if you want a fresh start")
+                  time.sleep(10)
+
+
+          def may_dispatch():
+              """Last step of the old runner: 0 = start a new session, 4 = a newer one has already taken over."""
+              end = time.time() + 120
+              while newer_run():
+                  if time.time() > end:
+                      return 4
+                  time.sleep(10)
+              return 0
+
+
+          def dup():
+              """0 when a second session is alive next to this one."""
+              o = others()
+              if not o or not (o[0] or o[1]):
+                  return 1
+              print(", ".join(str(i) for i in o[0] + o[1]))
+              return 0
+
+
+          def public_up():
+              """Does the old runner still answer on the public address? None = unknown."""
+              url = os.environ.get("PANEL_URL", "")
+              if not url.startswith("https://"):
+                  return None
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=10):
+                      return True
+              except urllib.error.HTTPError as e:
+                  return e.code < 500
+              except OSError:
                   return False
 
 
@@ -1482,10 +1579,36 @@ jobs:
               return STAND_DOWN
 
 
-          def old_gone():
-              """The old runner stopped answering. Only take over if nobody newer will."""
-              if newer_run():
-                  return stand_down("a newer run is already active")
+          def old_gone(mode=""):
+              """No answer on the control channel. That alone does not prove the old runner is dead, so check before taking over."""
+              log("no answer from the old runner; checking whether it is still alive")
+              end, down = time.time() + 240, 0
+              while True:
+                  o = others()
+                  if o and o[1]:
+                      return stand_down("a newer run is already active")
+                  r = call("POST", "/golive", "going live", 8) if mode == "golive" else call("GET", "/state", "reconnected")
+                  if r:
+                      if r["state"] in ("committed", "draining", "done"):
+                          return 0
+                      if r["state"] in ("failed", "aborted"):
+                          return stand_down(r["reason"])
+                      if mode == "check":
+                          return 1
+                      if mode != "golive":
+                          call("POST", "/fail", "lost contact during " + (mode or "transfer"))
+                          return stand_down("lost contact with the old runner")
+                  if o and not o[0]:
+                      break                       # GitHub says it has ended
+                  up = public_up()
+                  down = down + 1 if up is False else 0
+                  if down >= 4:
+                      break                       # nobody serves the public address any more
+                  if time.time() > end:
+                      if o or up:
+                          return stand_down("the old runner is still alive but cannot be reached")
+                      break
+                  time.sleep(8)
               log("old runner is gone and no newer run exists; going live with the data already copied")
               os.unlink(PENDING)
               return 0
@@ -1595,7 +1718,11 @@ jobs:
                   if r["state"] in ("failed", "aborted"):
                       return stand_down(r["reason"])
               elif now - st["seen"] > 90:
-                  return old_gone()
+                  rc = old_gone("check")
+                  if rc == 1:
+                      st["seen"] = time.time()
+                      save(f"{CTL}/check.json", st)
+                  return rc
               save(f"{CTL}/check.json", st)
               if r and r["remaining"] < LAST_CALL and "panel" not in miss:
                   log("old runner is nearly out of time; going live with what is ready")
@@ -1618,7 +1745,7 @@ jobs:
                       break
                   time.sleep(0.7)
               else:
-                  return stand_down("final sync did not finish") if r else old_gone()
+                  return stand_down("final sync did not finish") if r else old_gone("final sync")
               try:
                   p, d = load(PENDING), f"{CTL}/final_in"
                   shutil.rmtree(d, ignore_errors=True)
@@ -1700,7 +1827,7 @@ jobs:
                   if r:
                       return 0 if r["state"] == "committed" else stand_down(r["reason"] or r["state"])
                   time.sleep(2)
-              return old_gone()
+              return old_gone("golive")
 
 
           def ack():
@@ -1752,7 +1879,8 @@ jobs:
                   sys.exit(0 if busy() else 1)
               else:
                   fn = {"prepare": prepare, "server": server, "export-engine": export_engine, "no-snapshot": no_snapshot, "unpack-db": unpack_db,
-                        "restore-engine": restore_engine, "check": check, "final": final, "golive": golive, "ack": ack, "give-up": give_up}[cmd]
+                        "restore-engine": restore_engine, "check": check, "final": final, "golive": golive, "ack": ack, "give-up": give_up,
+                        "single": single, "may-dispatch": may_dispatch, "dup": dup}[cmd]
                   rc = fn(*args)
                   sys.exit(rc if isinstance(rc, int) else 0)
           HOPYEOF
@@ -1761,6 +1889,13 @@ jobs:
             HKEY=$(python3 /tmp/handoff.py key "$HANDOFF_TOKEN")
             echo "::add-mask::$HKEY"
             python3 -c 'import json,sys; json.dump({"url": sys.argv[1].rstrip("/"), "token": sys.argv[2]}, open("/tmp/cf_router/pending.json", "w"))' "$HANDOFF_URL" "$HANDOFF_TOKEN"
+          fi
+          if [ -z "$HKEY" ]; then
+            rc=0; sudo -E python3 /tmp/handoff.py single || rc=$?
+            if [ "$rc" = "3" ]; then
+              echo "::error::Another session of this workflow is already live. This run stops so two copies never serve at once."
+              exit 1
+            fi
           fi
 
           if [ "$FREE_DISK" = "true" ]; then
@@ -2192,7 +2327,7 @@ jobs:
             sudo docker exec cf-auto-proxy nginx -s reload >/dev/null 2>&1 || true
           fi
           [ "$ROOT_DOMAIN" = "auto" ] || export IN_DOM="$ROOT_DOMAIN"
-          PANEL_URL="https://${PANEL_SUB}.${ROOT_DOMAIN}"
+          export PANEL_URL="https://${PANEL_SUB}.${ROOT_DOMAIN}"
           echo "=========================================================="
           echo " COOLIFY PANEL : ${PANEL_URL}"
           echo " AUTO-ROUTER   : https://<app>.${ROOT_DOMAIN}"
@@ -2944,6 +3079,10 @@ jobs:
 
               if [ "$NOW_EPOCH" -ge "$NEXT_30M_EPOCH" ]; then
                 NEXT_30M_EPOCH=$((NOW_EPOCH + 1800))
+                if DUP_RUNS=$(ho dup); then
+                  echo "::warning::Another session is running next to this one (run ${DUP_RUNS}). Keep only one, or data will split."
+                  /tmp/notify.sh "[WARN] Two sessions are live for ${PANEL_URL} (other run: ${DUP_RUNS}). Keep only one." &
+                fi
                 echo "[$((ELAPSED / 60))/${DURATION}m] Heartbeat OK — syncing whole-state snapshot to $GH_REPO..."
                 /tmp/run_backup.sh "30m-periodic" &
               fi
@@ -2958,7 +3097,7 @@ jobs:
               sleep 1
             done
           fi
-          echo "Requested duration (${DURATION}m) reached. Shutting down."
+          if [ ! -f /tmp/cf_router/renew_ok ]; then echo "Requested duration (${DURATION}m) reached. Shutting down."; fi
 
       - name: Final Clean Shutdown Snapshot & 24/7 Auto-Renew
         if: ${{ always() }}
@@ -2996,6 +3135,11 @@ jobs:
           fi
           if [ "$AUTO_RENEW" = "true" ] && [ "$JOB_STATUS" != "cancelled" ]; then
             WF_FILE=$(echo "$GITHUB_WORKFLOW_REF" | sed -E 's|.*/([^/@]+)@.*|\1|')
+            rc=0; sudo -E python3 /tmp/handoff.py may-dispatch || rc=$?
+            if [ "$rc" = "4" ]; then
+              echo "[24/7-RENEW] A newer session is already running; not starting another one."
+              exit 0
+            fi
             echo "[24/7-RENEW] Dispatching next session for $WF_FILE on $GITHUB_REF_NAME..."
             PAYLOAD=$(python3 -c 'import json,os; print(json.dumps({"ref": os.environ["GITHUB_REF_NAME"], "inputs": {"coolify_version": os.environ["IN_VER"], "duration_minutes": os.environ["IN_DUR"], "free_disk_space": os.environ["IN_DISK"], "domain": os.environ["IN_DOM"], "panel_subdomain": os.environ["IN_SUB"], "enable_backup_sync": os.environ["ENABLE_SYNC"], "restore_snapshot": "latest", "auto_renew": "true"}}))')
             OK=0
