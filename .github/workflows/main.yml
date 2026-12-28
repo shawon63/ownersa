@@ -3151,6 +3151,238 @@ jobs:
           BKEOF
           chmod +x /tmp/run_backup.sh
 
+          cat > /tmp/heal_apps.py << 'HEALEOF'
+          """One pass over every public app. A dead one gets a few targeted repairs, then one clear explanation."""
+          import http.client, json, os, re, subprocess, sys, time
+          from concurrent.futures import ThreadPoolExecutor
+
+          CTL = "/tmp/cf_router"
+          STATE = f"{CTL}/heal_state.json"
+          ROOTS = ["/etc/dokploy/compose", "/data/coolify/services", "/data/coolify/applications", "/data/coolify/databases"]
+          DYNAMIC = ["/etc/dokploy/traefik/dynamic", "/data/coolify/proxy/dynamic"]
+          DOWN = (0, 502, 503, 504)
+          DBS = re.compile(r"postgres|mysql|mariadb|mongo|redis|supabase", re.I)
+          START, FIRST, SECOND, GIVE_UP, EVERY = 2, 6, 11, 15, 60      # counted in passes of about 30 seconds
+
+
+          def run(cmd, timeout=60, cwd=None):
+              try:
+                  r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+                  return r.returncode, r.stdout.strip()
+              except (OSError, subprocess.TimeoutExpired):
+                  return 1, ""
+
+
+          def say(msg):
+              print(f"[SELF-HEAL] {msg}", flush=True)
+
+
+          def notify(msg):
+              if os.access("/tmp/notify.sh", os.X_OK):
+                  subprocess.Popen(["/tmp/notify.sh", f"[SELF-HEAL] {msg}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+          def probe(host):
+              try:
+                  c = http.client.HTTPConnection("127.0.0.1", 80, timeout=5)
+                  c.request("GET", "/", headers={"Host": host})
+                  return c.getresponse().status
+              except (OSError, http.client.HTTPException):
+                  return 0
+
+
+          def hosts_in(rule):
+              return {h for grp in re.findall(r"Host\(([^)]*)\)", rule) for h in re.findall(r"`([^`]+)`", grp)}
+
+
+          def containers():
+              ids = run(["docker", "ps", "-aq"])[1].split()
+              try:
+                  return json.loads(run(["docker", "inspect", *ids])[1]) if ids else []
+              except ValueError:
+                  return []
+
+
+          def labels(c):
+              return c["Config"].get("Labels") or {}
+
+
+          def owners(host, cs):
+              """[(container, port the domain points to)]"""
+              res = []
+              for c in cs:
+                  lb = labels(c)
+                  for k, v in lb.items():
+                      m = re.fullmatch(r"traefik\.http\.routers\.(.+)\.rule", k)
+                      if m and host in hosts_in(v):
+                          svc = lb.get(f"traefik.http.routers.{m[1]}.service", m[1])
+                          res.append((c, lb.get(f"traefik.http.services.{svc}.loadbalancer.server.port", "")))
+                          break
+              return res
+
+
+          def files_with(host, roots, names):
+              for root in roots:
+                  for d, sub, files in os.walk(root):
+                      if d.count("/") - root.count("/") >= 3:
+                          sub[:] = []
+                      for n in files:
+                          if n.endswith(names):
+                              try:
+                                  with open(os.path.join(d, n), errors="replace") as f:
+                                      txt = f.read()
+                              except OSError:
+                                  continue
+                              if f"`{host}`" in txt:
+                                  yield os.path.join(d, n), txt
+
+
+          def routed_service(host):
+              """Apps routed by a Traefik file instead of labels: (service name, port)."""
+              for _, txt in files_with(host, DYNAMIC, (".yml", ".yaml")):
+                  m = re.search(r"url:\s*[\"']?https?://([\w.-]+):(\d+)", txt)
+                  if m:
+                      return m[1], m[2]
+              return None
+
+
+          def compose_up(host, own):
+              """Only this app's own stack."""
+              todo = {}
+              for c, _ in own:
+                  lb = labels(c)
+                  proj, d = lb.get("com.docker.compose.project"), lb.get("com.docker.compose.project.working_dir", "")
+                  cfg = [f for f in lb.get("com.docker.compose.project.config_files", "").split(",") if f]
+                  if proj and cfg and os.path.isdir(d) and all(os.path.isfile(f) for f in cfg):
+                      todo[proj] = (d, cfg)
+              if not todo:            # containers are gone, or were started from a path that no longer exists
+                  known = next((labels(c).get("com.docker.compose.project") for c, _ in own), None)
+                  for path, _ in files_with(host, ROOTS, ("docker-compose.yml", "docker-compose.yaml")):
+                      root = next(r for r in ROOTS if path.startswith(r + "/"))
+                      todo[known or path[len(root) + 1:].split("/")[0]] = (os.path.dirname(path), [path])
+                      break
+              for proj, (d, cfg) in todo.items():
+                  run(["docker", "compose", "-p", proj, *[a for f in cfg for a in ("-f", f)], "up", "-d"], 180, d)
+              return list(todo)
+
+
+          def age(c):
+              try:
+                  t = time.strptime(c["State"]["StartedAt"][:19], "%Y-%m-%dT%H:%M:%S")
+                  import calendar
+                  return time.time() - calendar.timegm(t)
+              except ValueError:
+                  return 0
+
+
+          def restart(host, own, codes):
+              """Restart what serves this domain, unless that would hurt a database or another working app."""
+              if os.path.exists(f"{CTL}/p2p_active"):
+                  return []
+              done = []
+              for c, _ in own:
+                  name = c["Name"].lstrip("/")
+                  shared = {h for k, v in labels(c).items() if k.endswith(".rule") for h in hosts_in(v)} - {host}
+                  if DBS.search(name) or any(codes.get(h, 0) not in DOWN for h in shared if h in codes):
+                      continue
+                  if c["State"].get("Running") and (age(c) < 120 or (c["State"].get("Health") or {}).get("Status") == "starting"):
+                      continue
+                  if run(["docker", "restart", name], 90)[0] == 0:
+                      done.append(name)
+              if not own:
+                  svc = routed_service(host)
+                  if svc and not DBS.search(svc[0]) and run(["docker", "service", "inspect", svc[0]])[0] == 0:
+                      if run(["docker", "service", "update", "--force", "--detach", svc[0]], 90)[0] == 0:
+                          done.append(svc[0])
+              return done
+
+
+          def listening(c):
+              """{port: reachable from outside the container}"""
+              res = {}
+              for f in ("tcp", "tcp6"):
+                  try:
+                      with open(f"/proc/{c['State']['Pid']}/net/{f}") as fh:
+                          rows = fh.read().splitlines()[1:]
+                  except OSError:
+                      continue
+                  for r in rows:
+                      p = r.split()
+                      if p[3] == "0A":
+                          ip, port = p[1].split(":")
+                          local = ip.endswith("7F") and len(ip) == 8 or ip == "00000000000000000000000001000000"
+                          if ip == "0B00007F":
+                              continue            # Docker's own DNS
+                          res[int(port, 16)] = res.get(int(port, 16), False) or not local
+              return res
+
+
+          def explain(own, host):
+              if not own:
+                  svc = routed_service(host)
+                  return f"the domain points to service {svc[0]} port {svc[1]}; check that it is running" if svc else "no container has this domain; redeploy the app or delete the domain"
+              c, port = own[0]
+              name = c["Name"].lstrip("/")
+              if not c["State"].get("Running"):
+                  return f"container {name} is not running (exit code {c['State'].get('ExitCode')}); check its log"
+              ls = listening(c)
+              seen = ", ".join(f"{p}{'' if ok else ' (127.0.0.1 only)'}" for p, ok in sorted(ls.items())) or "none"
+              if not port:
+                  return f"no port is set on the domain; container {name} listens on: {seen}"
+              if not port.isdigit() or int(port) not in ls:
+                  return f"the domain points to port {port} but nothing listens there in {name}; it listens on: {seen}"
+              if not ls[int(port)]:
+                  return f"{name} listens on port {port} only on 127.0.0.1; it must listen on 0.0.0.0"
+              return f"{name} listens on port {port} but does not answer HTTP there; the domain may need another port. It listens on: {seen}"
+
+
+          def main():
+              try:
+                  with open(f"{CTL}/app_map.txt") as f:
+                      apps = [l.rstrip("\n").split("\t") for l in f if "\t" in l]
+              except OSError:
+                  return
+              try:
+                  with open(STATE) as f:
+                      st = json.load(f)
+              except (OSError, ValueError):
+                  st = {}
+              with ThreadPoolExecutor(8) as ex:
+                  codes = dict(zip([a[0] for a in apps], ex.map(lambda a: probe(a[0]), apps)))
+              new, cs = {}, None
+              for host, pub in apps:
+                  code, n = codes[host], st.get(host, 0)
+                  if code not in DOWN:
+                      if n >= START:
+                          say(f"https://{pub} is back up (HTTP {code})")
+                      continue
+                  n += 1
+                  new[host] = n
+                  if n not in (START, FIRST, SECOND, GIVE_UP) and not (n > GIVE_UP and (n - GIVE_UP) % EVERY == 0):
+                      continue
+                  cs = containers()
+                  own = owners(host, cs)
+                  if n in (FIRST, SECOND):
+                      if code == 502:
+                          done = restart(host, own, codes)
+                          if done:
+                              say(f"https://{pub} still HTTP {code}; restarted {', '.join(done)}")
+                  elif n == GIVE_UP:
+                      why = explain(own, host)
+                      say(f"https://{pub} is still down (HTTP {code}) after repairs. Reason: {why}. Trying again every 30 min.")
+                      notify(f"https://{pub} is down (HTTP {code}): {why}")
+                  else:
+                      up = compose_up(host, own)
+                      if n == START:
+                          say(f"https://{pub} returned HTTP {code}; " + (f"starting its stack {', '.join(up)}" if up else "no compose stack found for it"))
+              with open(STATE, "w") as f:
+                  json.dump(new, f)
+
+
+          if __name__ == "__main__":
+              main()
+          HEALEOF
+
           discover_app_hosts() {
             {
               sudo grep -rhoE 'Host\(`[^`]+`\)' /etc/dokploy/traefik/dynamic/ 2>/dev/null || true
@@ -3486,31 +3718,9 @@ jobs:
                 /tmp/notify.sh "[SELF-HEAL] Restarted unhealthy container: ${cname}" &
               done
 
-              # Layer 4: Live HTTP probe for every deployed app (restart compose stack if down twice in a row)
+              # Layer 4: Live HTTP probe for every deployed app (repairs only the app that is down, then backs off)
               if [ "$ELAPSED" -ge 90 ] && [ -s /tmp/cf_router/app_map.txt ]; then
-                while IFS=$'\t' read -r orig pub; do
-                  [ -z "$orig" ] && continue
-                  hcode=$(curl -sS --connect-timeout 2 --max-time 4 -o /dev/null -w '%{http_code}' -H "Host: ${orig}" http://127.0.0.1:80 2>/dev/null || echo "000")
-                  fcount_file="/tmp/cf_router/app_fail_${pub}"
-                  if [ "$hcode" = "000" ] || [ "$hcode" = "502" ] || [ "$hcode" = "503" ] || [ "$hcode" = "504" ]; then
-                    fc=$(($(cat "$fcount_file" 2>/dev/null || echo 0) + 1))
-                    echo "$fc" > "$fcount_file"
-                    if [ "$fc" -ge 2 ]; then
-                      echo "0" > "$fcount_file"
-                      echo "[SELF-HEAL] App https://${pub} returned HTTP ${hcode} — bringing compose stacks up..."
-                      if sudo test -d /etc/dokploy/compose; then
-                        for cfile in $(sudo find /etc/dokploy/compose -maxdepth 4 -name "docker-compose.yml" 2>/dev/null); do
-                          cdir=$(dirname "$cfile")
-                          pname=$(basename "$(dirname "$cdir")")
-                          sudo bash -c 'cd "$1" && docker compose -p "$2" up -d' _ "$cdir" "$pname" >/dev/null 2>&1 || true
-                        done
-                      fi
-                      /tmp/notify.sh "[SELF-HEAL] App https://${pub} was down (${hcode}) — auto-restarted" &
-                    fi
-                  else
-                    rm -f "$fcount_file"
-                  fi
-                done < /tmp/cf_router/app_map.txt
+                sudo python3 /tmp/heal_apps.py || true
               fi
             fi
 
