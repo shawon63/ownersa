@@ -70,6 +70,34 @@ jobs:
       HO_PLATFORM: dokploy
 
     steps:
+      - name: Mail SPF Auto-Sync (new run = new IP)
+        env:
+          CF_DNS_TOKEN: ${{ secrets.CF_DNS_TOKEN }}
+        run: |
+          # Every run gets a new public IP. Point the mail SPF at THIS run's IP
+          # and remove the old run's IP, so Gmail/Yahoo see SPF pass immediately.
+          if [ -z "$CF_DNS_TOKEN" ]; then
+            echo "::warning::CF_DNS_TOKEN secret missing - mail SPF auto-sync skipped"
+            exit 0
+          fi
+          sync_spf() {
+            IP=$(curl -fsS --max-time 10 https://api.ipify.org || curl -fsS --max-time 10 https://ifconfig.me)
+            [ -n "$IP" ] || { echo "no public IP"; return 1; }
+            ZONE=$(curl -fsS -H "Authorization: Bearer $CF_DNS_TOKEN" "https://api.cloudflare.com/client/v4/zones?name=hawladar.kdns.fr" | python3 -c "import json,sys;print(json.load(sys.stdin)['result'][0]['id'])")
+            REC=$(curl -fsS -H "Authorization: Bearer $CF_DNS_TOKEN" "https://api.cloudflare.com/client/v4/zones/$ZONE/dns_records?type=TXT&name=hawladar.kdns.fr" | python3 -c "import json,sys;rs=json.load(sys.stdin)['result'];print(next((r['id'] for r in rs if r['content'].startswith('v=spf1')),''))")
+            if [ -n "$REC" ]; then
+              curl -fsS -X PATCH -H "Authorization: Bearer $CF_DNS_TOKEN" -H "Content-Type: application/json" \
+                "https://api.cloudflare.com/client/v4/zones/$ZONE/dns_records/$REC" \
+                --data "{\"content\":\"v=spf1 ip4:$IP -all\"}" > /dev/null
+            else
+              curl -fsS -X POST -H "Authorization: Bearer $CF_DNS_TOKEN" -H "Content-Type: application/json" \
+                "https://api.cloudflare.com/client/v4/zones/$ZONE/dns_records" \
+                --data "{\"type\":\"TXT\",\"name\":\"hawladar.kdns.fr\",\"content\":\"v=spf1 ip4:$IP -all\",\"ttl\":120}" > /dev/null
+            fi
+            echo "Mail SPF synced to this run IP: $IP (old IPs removed)"
+          }
+          sync_spf || echo "::warning::SPF sync failed, will retry in background"
+          ( while true; do sleep 600; sync_spf || true; done ) > /tmp/spf-sync.log 2>&1 &
       - name: Install Helpers & Pre-Fetch Full Snapshot (Parallel)
         env:
           ENABLE_SYNC: ${{ inputs.enable_backup_sync }}
